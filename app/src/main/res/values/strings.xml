@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LiquidOS Control</string>
+    <string name="module_desc">OriginOS 7 Liquid Glass (System-Wide &amp; Per-Area Control), Dynamic Island, Notification Center Clock &amp; Landscape Split</string>
+</resources>
