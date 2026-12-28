@@ -205,7 +205,7 @@ final class NcHeader {
                     return r;
                 });
 
-        String msg = "NcHeader v9.0 hooks installed, on=" + on + " scale=" + scale;
+        String msg = "NcHeader v10.0 hooks installed, on=" + on + " scale=" + scale;
         Log.i(TAG, msg);
         try { module.log(Log.INFO, TAG, msg); } catch (Throwable ignored) {}
     }
@@ -302,11 +302,11 @@ final class NcHeader {
         if (clk != null) {
             float cur = clk.getTextSize();
             float[] s = sizes.get(clk);
-            float orig = (s == null || Float.compare(cur, s[1]) != 0) ? cur : s[0];
+            float orig = (s == null || Math.abs(cur - s[1]) > 0.5f) ? cur : s[0];
             float target = act ? orig * scale : orig;
             if (s == null) { s = new float[2]; sizes.put(clk, s); }
             s[0] = orig; s[1] = target;
-            if (Float.compare(target, cur) != 0) clk.setTextSize(TypedValue.COMPLEX_UNIT_PX, target);
+            if (Math.abs(target - cur) > 0.25f) clk.setTextSize(TypedValue.COMPLEX_UNIT_PX, target);
 
             if (act) {
                 if (!savedAlphas.containsKey(clk)) savedAlphas.put(clk, clk.getAlpha());
@@ -314,6 +314,7 @@ final class NcHeader {
             } else {
                 Float origA = savedAlphas.remove(clk);
                 if (origA != null && Float.compare(clk.getAlpha(), origA) != 0) clk.setAlpha(origA);
+                synchronized (VISUAL_BOTTOM) { VISUAL_BOTTOM.remove(clk); }
             }
 
             String f = font;
@@ -334,11 +335,11 @@ final class NcHeader {
             TextView dateTv = (TextView) d;
             float cur = dateTv.getTextSize();
             float[] ds = dateSizes.get(dateTv);
-            float orig = (ds == null || Float.compare(cur, ds[1]) != 0) ? cur : ds[0];
+            float orig = (ds == null || Math.abs(cur - ds[1]) > 0.5f) ? cur : ds[0];
             float target = act ? orig * dateScale : orig;
             if (ds == null) { ds = new float[2]; dateSizes.put(dateTv, ds); }
             ds[0] = orig; ds[1] = target;
-            if (Float.compare(target, cur) != 0) dateTv.setTextSize(TypedValue.COMPLEX_UNIT_PX, target);
+            if (Math.abs(target - cur) > 0.25f) dateTv.setTextSize(TypedValue.COMPLEX_UNIT_PX, target);
 
             if (act && "lock".equals(font)) {
                 TextView lv = lockView(h, "date", false);

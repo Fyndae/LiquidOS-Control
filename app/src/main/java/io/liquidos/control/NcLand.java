@@ -139,7 +139,7 @@ final class NcLand {
                     return chain.proceed(new Object[]{(float) topPadding(v), chain.getArg(1)});
                 });
 
-        String msg = "NcLand v9.0 hooks installed, on=" + on;
+        String msg = "NcLand v10.0 hooks installed, on=" + on;
         Log.i(TAG, msg);
         try { module.log(Log.INFO, TAG, msg); } catch (Throwable ignored) {}
     }

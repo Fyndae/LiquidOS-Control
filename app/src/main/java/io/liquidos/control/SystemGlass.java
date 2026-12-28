@@ -1,24 +1,44 @@
 package io.liquidos.control;
 
+import android.content.Context;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.Rect;
+import android.graphics.drawable.AdaptiveIconDrawable;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
+import android.widget.ImageView;
+import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -127,8 +147,8 @@ final class SystemGlass {
     private volatile float gRefr = 1f, gRefrR = 1f, gLight = 1f, gLightW = 1f, gLightSat = 1f, gLightAngle = 0f;
     private volatile float gDisp = 0f, gDispSat = 1f, gLens = 0f;
     private volatile float gZeroTint = 1f, gZeroBlur = 1f, gBgBlur = 1f;
-    private volatile float gSliderFillOpacity = 0.88f; // 0.00 (transparent) .. 1.00 (solid opaque) for CC Volume/Brightness & Floating Volume fill bars
-    private volatile float gSliderFillLum = 0.95f;     // 0.00 (dark charcoal) .. 1.00 (bright pure white) for slider fill bars
+    private volatile float gSliderFillOpacity = 0.92f; // 0.00 (transparent) .. 1.00 (solid opaque) for CC Volume/Brightness & Floating Volume fill bars
+    private volatile float gSliderFillLum = 0.98f;     // 0.00 (dark charcoal) .. 1.00 (bright pure white) for slider fill bars
     private volatile boolean sliderDarkInNight = false; // Optional: auto dark fill in Dark Mode, bright white in Light Mode
     private volatile float gBgDim = 0.0f;       // -0.80 (dim bright bg) .. 0.0 (stock) .. +0.60 (lift dark bg)
     private volatile float gExposure = 0.0f;    // -0.55 .. +0.80 HWUI HDR exposure gain (mGainExposure)
@@ -157,6 +177,8 @@ final class SystemGlass {
     private static final int CF_VOL_SUB            = 1 << 8;
     private static final int CF_CC_MEDIA           = 1 << 9;
     private static final int CF_LAUNCHER_FOLDER_BG = 1 << 10;
+    private static final int CF_VOL_SEEKBAR_BG     = 1 << 11;
+    private static final int CF_GRADIENT_BLUR      = 1 << 12;
 
     // Per-area controls: enable, profile, blur/tint/refr/light multipliers, frosted->glass mode, bg light/exposure/darkFloor
     private final EnumMap<Area, Boolean> areaEnabled = new EnumMap<>(Area.class);
@@ -179,6 +201,7 @@ final class SystemGlass {
         Field l2, l2W;
         Field disp, dispSat, lens;
         Field scale, useNpu, blurLevel, optKawase, vibrancyType, hasLiquidFusion;
+        Field useBlurLayersX, useBlurLayersY;
     }
 
     private volatile boolean fReady;
@@ -189,6 +212,7 @@ final class SystemGlass {
     private Field fL2, fL2W;
     private Field fDisp, fDispSat, fLens;
     private Field fScale, fUseNpu, fBlurLevel, fOptKawase, fVibrancyType, fHasLiquidFusion;
+    private Field fUseBlurLayersX, fUseBlurLayersY;
 
     // Reflection cache for View / VivoViewImpl
     private Field fView, fViewVivo, fMaterialContentType;
@@ -203,11 +227,18 @@ final class SystemGlass {
     private Method mSetBlurScale, mSetWinBlurScale, mSetMaterialUseNpu;
     private Method mChooseMaterialBlurIter, mChooseBlurIter, mChooseWinBlurIter;
 
-    // Reflection cache for floating VivoVolumeSeekbarProgress
-    private Field fVolPaint, fVolIsGray;
-    private Method mVolGetColor;
-    private final Map<View, Boolean> volProgressViews = new WeakHashMap<>();
+    // Reflection cache for Volume dialog & Launcher2 popup scoped hooks
     private volatile boolean volHookInstalled = false;
+    private volatile boolean qsColorHookInstalled = false;
+    private static volatile Field fVolIsBriefSeekbar;
+    private final ThreadLocal<Integer> inVolumeHook = ThreadLocal.withInitial(() -> 0);
+    private final ThreadLocal<Integer> inVolResetReplay = ThreadLocal.withInitial(() -> 0);
+    private final Map<Object, Boolean> volDialogImpls = Collections.synchronizedMap(new WeakHashMap<>());
+    private Method mVolResetAllView;
+    private static final Map<View, Boolean> GRADIENT_BLUR_VIEWS = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Set<ClassLoader> originUiHookedLoaders = Collections.newSetFromMap(new WeakHashMap<>());
+    private final Set<ClassLoader> launcherHookedLoaders = Collections.newSetFromMap(new WeakHashMap<>());
+    private final ThreadLocal<Integer> inLauncherPopupScope = ThreadLocal.withInitial(() -> 0);
 
     // Active view tracking & O(1) area classification cache
     private final Map<View, Area> viewAreaCache = new WeakHashMap<>();
@@ -420,7 +451,8 @@ final class SystemGlass {
             return Area.POWER;
         }
         if (cn.contains("keyguard") || cn.contains("bouncer") || cn.contains("lockscreen")
-                || cn.contains(".aod.") || cn.contains("aodview") || cn.contains("fingerprint")) {
+                || cn.contains(".aod.") || cn.contains("aodview") || cn.contains("nightpearl")
+                || cn.contains("faceui") || cn.contains("lockicon") || cn.contains("fingerprint")) {
             return Area.LOCKSCREEN;
         }
         if (cn.contains(".qs.") || cn.contains("vivoqscenter") || cn.contains("qstile")
@@ -455,7 +487,8 @@ final class SystemGlass {
         }
         if (cn.contains("popupfusionlayout")) {
             flags |= CF_LAUNCHER_POPUP | CF_POPUP_FUSION_ROOT;
-        } else if (cn.contains("arrowpopup") || cn.contains("popupcontainerwitharrow")) {
+        } else if (cn.contains("arrowpopup") || cn.contains("popupcontainerwitharrow")
+                || cn.contains("popupcontainerfunctionview") || cn.contains("customdeepshortcutview")) {
             flags |= CF_LAUNCHER_POPUP;
         }
         if (cn.contains("vtip")) {
@@ -469,11 +502,15 @@ final class SystemGlass {
         }
         if (cn.contains("vivovolumeseekbarprogress")) {
             flags |= CF_FLOAT_VOL;
-        }
-        if (cn.contains("seekbar") || cn.contains("progress") || cn.contains("slider")
-                || cn.contains("button") || cn.contains("ringer") || cn.contains("mute")
-                || cn.contains("icon") || cn.contains("expand")) {
+        } else if (cn.contains("vivovolumeseekbarbackground")) {
+            flags |= CF_VOL_SEEKBAR_BG;
+        } else if (cn.contains("vivovolumemusicview") || cn.contains("volumeicon") || cn.contains("volumemute")) {
             flags |= CF_VOL_SUB;
+        }
+        if (cn.contains("vblurlinearlayout") || cn.contains("gradientblur")
+                || cn.contains("headertopblur") || cn.contains("topblurview")
+                || cn.contains("bottomblurview")) {
+            flags |= CF_GRADIENT_BLUR;
         }
         if (cn.contains("mediacontrol") || cn.contains("qsmedia") || cn.contains("musiccard")
                 || cn.contains("mediapanel") || cn.contains("vivomediaview") || cn.contains("mediacontainer")) {
@@ -723,14 +760,32 @@ final class SystemGlass {
      * BottomSheets, and modal system dialogs that MUST keep smooth high-quality frosted blur
      * and gentle perimeter-only bevel (never aggressive refraction or low-blur text smearing).
      */
+    private boolean isBiometricView(View view) {
+        if (view == null) return false;
+        try {
+            Object cur = view;
+            for (int d = 0; d < 7 && cur != null; d++) {
+                String cn = cur.getClass().getName().toLowerCase(Locale.US);
+                if (cn.contains("biometric") || cn.contains("authcontainer")
+                        || cn.contains("credential") || cn.contains("fingerprint") || cn.contains("faceui")) {
+                    return true;
+                }
+                cur = (cur instanceof View) ? ((View) cur).getParent() : null;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private boolean isSensitiveDialogOrBiometric(View view, Area area) {
-        if (area == Area.DIALOGS) return true;
+        if (isBiometricView(view)) return true;
+        boolean forceDialogGlass = "on".equals(areaUpgradeMode.get(Area.DIALOGS));
+        if (area == Area.DIALOGS) return !forceDialogGlass;
         if (view != null) {
             try {
                 Object cur = view;
                 for (int d = 0; d < 7 && cur != null; d++) {
                     if ((classFlags(cur.getClass()) & CF_SENSITIVE) != 0) {
-                        return true;
+                        return !forceDialogGlass;
                     }
                     cur = (cur instanceof View) ? ((View) cur).getParent() : null;
                 }
@@ -742,10 +797,10 @@ final class SystemGlass {
                         CharSequence tcs = wlp.getTitle();
                         if (tcs != null && tcs.length() > 0) {
                             String t = tcs.toString().toLowerCase(Locale.US);
-                            if (t.contains("biometric") || t.contains("credential")
-                                    || t.contains("dialog") || t.contains("alert")
+                            if (t.contains("biometric") || t.contains("credential")) return true;
+                            if (t.contains("dialog") || t.contains("alert")
                                     || t.contains("uninstall") || t.contains("delete")) {
-                                return true;
+                                return !forceDialogGlass;
                             }
                         }
                     }
@@ -805,7 +860,33 @@ final class SystemGlass {
         // Keep open-folder & long-press backdrop blur rich even if user lowered closed-folder icon blur
         float base = Math.max(p.blur, gBlur);
         if (base <= 0.01f) return 0f;
-        return clamp(Math.max(base, 0.45f + 0.55f * base), 0.30f, 2.5f);
+        return clamp(Math.max(base, 0.85f + 0.55f * base), 0.65f, 2.5f);
+    }
+
+    private static boolean isGradientBlurView(View v) {
+        return v != null && ((classFlags(v.getClass()) & CF_GRADIENT_BLUR) != 0
+                || Boolean.TRUE.equals(GRADIENT_BLUR_VIEWS.get(v)));
+    }
+
+    private boolean isGradientBlurGeometry(Object geo) {
+        if (geo == null) return false;
+        try {
+            GeoFields gf = this.geoFields;
+            if (gf == null) {
+                ensureGeoFields(geo.getClass());
+                gf = this.geoFields;
+            }
+            if (gf != null) {
+                if (gf.useBlurLayersX != null && gf.useBlurLayersX.getBoolean(geo)) return true;
+                if (gf.useBlurLayersY != null && gf.useBlurLayersY.getBoolean(geo)) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private float computeGradientBlurMult(Params p) {
+        if (p.blur <= 0.01f && gBlur <= 0.01f) return 0f;
+        return clamp(Math.max(p.blur, 0.95f), 0.75f, 1.85f);
     }
 
     private boolean isFullScreenBackdrop(Object impl, View view) {
@@ -1023,9 +1104,11 @@ final class SystemGlass {
     private int computeSliderFillRgb(boolean dark) {
         float lum = clamp(gSliderFillLum, 0f, 1f);
         if (sliderDarkInNight && dark) {
-            // Adaptive dark fill in dark scenarios: 0% -> #101218, 100% -> #484E5A
-            int base = Math.round(16f + lum * 56f);
-            return Color.rgb(base, Math.min(255, base + 2), Math.min(255, base + 6));
+            // Adaptive dark fill in dark mode: legible smoked graphite (#282D36) -> cool slate (#8892A4)
+            int r = Math.round(40f + lum * 96f);
+            int g = Math.round(45f + lum * 101f);
+            int b = Math.round(54f + lum * 110f);
+            return Color.rgb(Math.min(255, r), Math.min(255, g), Math.min(255, b));
         }
         // Manual direct luminance ramp: 0% -> #1A1D24 (dark), 50% -> #9499A3 (neutral), 100% -> #FFFFFF (pure white)
         int r = Math.round(26f + lum * 229f);
@@ -1055,11 +1138,23 @@ final class SystemGlass {
      */
     private static boolean isVolumeSubControl(Area area, View v) {
         if (area != Area.VOLUME || v == null) return false;
-        if ((classFlags(v.getClass()) & CF_VOL_SUB) != 0) {
-            return true;
+        int flags = classFlags(v.getClass());
+        if ((flags & CF_VOL_SEEKBAR_BG) != 0) {
+            try {
+                Field f = fVolIsBriefSeekbar;
+                if (f == null) {
+                    f = findField(v.getClass(), "mIsBriefSeekbar");
+                    if (f != null) fVolIsBriefSeekbar = f;
+                }
+                if (f != null) {
+                    // Collapsed side bar background (mIsBriefSeekbar == true) gets FULL Liquid Glass;
+                    // Expanded 4-slider inner grooves (mIsBriefSeekbar == false) stay clean frosted grooves!
+                    return !f.getBoolean(v);
+                }
+            } catch (Throwable ignored) {}
+            return false;
         }
-        int w = v.getWidth(), h = v.getHeight();
-        return w > 0 && h > 0 && Math.min(w, h) <= 180;
+        return (flags & CF_VOL_SUB) != 0;
     }
 
     /**
@@ -1067,19 +1162,21 @@ final class SystemGlass {
      * white 0.90 fusion=6 + white 0.86 fusion=0) and Volume/Brightness slider progress views.
      */
     private static boolean isActiveOpaqueCustom(Area area, View view, Object[] raw) {
-        if (isCcSliderProgress(view) || isFloatingVolumeProgress(view)) return true;
-        // Generic light-mask heuristic only applies to Control Center & Volume panels so
-        // Home Launcher / Widgets / Apps never get falsely hijacked as CC active ON tiles
-        if (area != Area.CC && area != Area.VOLUME) return false;
+        if (isCcSliderProgress(view)) return true;
+        // Generic light-mask heuristic only applies to Control Center so Volume / Home Launcher /
+        // Widgets / Apps never get falsely hijacked as CC active ON tiles
+        if (area != Area.CC) return false;
         if (raw == null || raw.length < 10) return false;
         float blur = (raw[0] instanceof Float) ? (Float) raw[0] : -1f;
         int col1 = (raw[2] instanceof Integer) ? (Integer) raw[2] : 0;
         float op1 = (raw[3] instanceof Float) ? (Float) raw[3] : 0f;
+        int fus1 = (raw[4] instanceof Integer) ? (Integer) raw[4] : 0;
         int col2 = (raw[5] instanceof Integer) ? (Integer) raw[5] : 0;
         float op2 = (raw[6] instanceof Float) ? (Float) raw[6] : 0f;
-        boolean lightMasks = isLightColor(col1) || isLightColor(col2);
-        if (lightMasks && op1 >= 0.65f && op2 >= 0.50f) return true;
-        if (lightMasks && blur <= 0.005f && (op1 >= 0.70f || op2 >= 0.70f)) return true;
+        boolean lightMasks = isLightColor(col1) && isLightColor(col2);
+        // Active ON tiles in OriginOS 7 (getQsActiveMaterialParam) use bright ColorDodge (fus1==6) + high op1/op2
+        if (lightMasks && fus1 == 6 && op1 >= 0.68f && op2 >= 0.55f) return true;
+        if (lightMasks && blur <= 0.005f && fus1 == 6 && (op1 >= 0.72f || op2 >= 0.72f)) return true;
         return false;
     }
 
@@ -1194,9 +1291,11 @@ final class SystemGlass {
                                 if (isAreaActive(area)) {
                                     ensureGeoFields(geo.getClass());
                                     boolean ccMedia = isCcMediaCard(area, curV);
-                                    boolean launcherPop = isLauncherPopupMenu(curV);
-                                    boolean wantUpgrade = launcherPop
-                                            || (ccMedia ? qsMusicGlass : shouldUpgradeBlurFor(area));
+                                    boolean gradBlur = isGradientBlurView(curV) || isGradientBlurGeometry(geo);
+                                    boolean floatVol = isFloatingVolumeProgress(curV);
+                                    boolean volSub = isVolumeSubControl(area, curV);
+                                    if (floatVol || volSub) return r;
+                                    boolean wantUpgrade = !gradBlur && (ccMedia ? qsMusicGlass : shouldUpgradeBlurFor(area));
                                     if (wantUpgrade && !isPopupOrUnderlayBlur(geo, curV)) {
                                         upgradeFrostedToGlass(geo, style, area, curV, paramsFor(area));
                                     } else {
@@ -1376,9 +1475,11 @@ final class SystemGlass {
                                     : computeEffectiveBlur(raw, mult, isDarkMode(view), false);
                         } else {
                             Params p = paramsFor(area);
-                            float mult = (area == Area.LAUNCHER && isLauncherFolderBackdrop(view))
-                                    ? computeLauncherBackdropBlurMult(p)
-                                    : p.blur;
+                            float mult = isGradientBlurView(view)
+                                    ? computeGradientBlurMult(p)
+                                    : ((area == Area.LAUNCHER && isLauncherFolderBackdrop(view))
+                                            ? computeLauncherBackdropBlurMult(p)
+                                            : p.blur);
                             scaled = raw > 2.0f
                                     ? clamp(raw * mult, 0f, Math.max(raw * 2.5f, 250f))
                                     : computeEffectiveBlur(raw, mult, isDarkMode(view), false);
@@ -1420,9 +1521,11 @@ final class SystemGlass {
                                     : computeEffectiveBlur(raw, mult, isDarkMode(view), false);
                         } else {
                             Params p = paramsFor(area);
-                            float mult = (area == Area.LAUNCHER && isLauncherFolderBackdrop(view))
-                                    ? computeLauncherBackdropBlurMult(p)
-                                    : p.blur;
+                            float mult = isGradientBlurView(view)
+                                    ? computeGradientBlurMult(p)
+                                    : ((area == Area.LAUNCHER && isLauncherFolderBackdrop(view))
+                                            ? computeLauncherBackdropBlurMult(p)
+                                            : p.blur);
                             scaled = raw > 2.0f
                                     ? clamp(raw * mult, 0f, Math.max(raw * 2.5f, 250f))
                                     : computeEffectiveBlur(raw, mult, isDarkMode(view), false);
@@ -1434,6 +1537,58 @@ final class SystemGlass {
                         } finally {
                             blurRadiusDepth.set(blurRadiusDepth.get() - 1);
                         }
+                    });
+            hookCount++;
+        }
+
+        // 3d-grad. Track gradient blur views via VivoViewImpl gradient methods so progressive blur
+        //          bars keep smooth multi-layer alpha/radius gradients without 3D glass distortion.
+        for (Method mg : vviCls.getDeclaredMethods()) {
+            String mn = mg.getName();
+            if (!"setGradientHeight".equals(mn)
+                    && !"setMaterialGradient".equals(mn)
+                    && !"setMaterialGradientAdd".equals(mn)
+                    && !"setMaterialGradientLayers".equals(mn)
+                    && !"setMaterialGradientLevel".equals(mn)
+                    && !"setBlurGradient".equals(mn)
+                    && !"setBlurGradientAdd".equals(mn)
+                    && !"setBlurGradientLayers".equals(mn)
+                    && !"setWindowBlurGradient".equals(mn)
+                    && !"setWindowBlurGradientAdd".equals(mn)
+                    && !"setWindowBlurGradientLayers".equals(mn)) {
+                continue;
+            }
+            if (mg.isSynthetic() || mg.isBridge() || Modifier.isAbstract(mg.getModifiers()) || Modifier.isNative(mg.getModifiers())) {
+                continue;
+            }
+            mg.setAccessible(true);
+            module.hook(mg)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object impl = chain.getThisObject();
+                        View view = getViewFromImpl(impl);
+                        if (view != null) {
+                            boolean firstMark = (GRADIENT_BLUR_VIEWS.put(view, Boolean.TRUE) == null);
+                            if (firstMark && !Boolean.TRUE.equals(replaying.get())) {
+                                maybeClearUpgradedCustomGlass(impl, view);
+                                boolean hasMat;
+                                synchronized (materialViews) { hasMat = materialViews.containsKey(view); }
+                                if (!hasMat) {
+                                    synchronized (custom10Views) { hasMat = custom10Views.containsKey(view); }
+                                }
+                                if (!hasMat) {
+                                    synchronized (custom13Views) { hasMat = custom13Views.containsKey(view); }
+                                }
+                                if (!hasMat) {
+                                    synchronized (custom14Views) { hasMat = custom14Views.containsKey(view); }
+                                }
+                                if (hasMat) {
+                                    if (view.isAttachedToWindow()) replaySingleView(view);
+                                    else watchAttach(view);
+                                }
+                            }
+                        }
+                        return chain.proceed();
                     });
             hookCount++;
         }
@@ -1506,8 +1661,14 @@ final class SystemGlass {
                         if (masterOn && hqBlur) {
                             int lvl = (Integer) chain.getArg(0);
                             // CRITICAL: NEVER touch blurLevel=2 (bit 1 = OriginOS Vibrancy shader used by
-                            // VivoVolumeSeekbarProgress & Volume icons — overwriting 2 breaks volume bar fill!)
+                            // Volume slider fill & icons), Launcher LiquidFusion popups, or GradientBlur!
                             if ((lvl & 2) != 0) return chain.proceed();
+                            View v = getViewFromImpl(chain.getThisObject());
+                            if (v != null && (isPopupFusionRoot(v) || isLauncherPopupMenu(v)
+                                    || isGradientBlurView(v) || isFloatingVolumeProgress(v)
+                                    || isVolumeSubControl(resolveAreaForView(v), v))) {
+                                return chain.proceed();
+                            }
                             int hi = lvl | 12;
                             if (hi != lvl) {
                                 blurIterDepth.set(blurIterDepth.get() + 1);
@@ -1755,7 +1916,7 @@ final class SystemGlass {
             hookCount++;
         }
 
-        String msg = "SystemGlass v9.0 installed in " + processName
+        String msg = "SystemGlass v10.1 installed in " + processName
                 + " (defaultArea=" + defaultArea.key + ", on=" + masterOn
                 + ", activeGlass=" + activeGlass + ", upgradeBlur=" + upgradeBlur
                 + ", hqBlur=" + hqBlur + ", hooks=" + hookCount + ")";
@@ -1796,8 +1957,14 @@ final class SystemGlass {
                         .intercept(chain -> {
                             if (masterOn && hqBlur) {
                                 int lvl = (Integer) chain.getArg(1);
-                                // Preserve Vibrancy bit 1 (blurLevel=2) used by Volume slider fill & icons!
+                                // Preserve Vibrancy bit 1 (blurLevel=2), LiquidFusion popups, GradientBlur, and Volume sub-controls!
                                 if ((lvl & 2) != 0) return chain.proceed();
+                                View v = (chain.getArg(0) instanceof View) ? (View) chain.getArg(0) : null;
+                                if (v != null && (isPopupFusionRoot(v) || isLauncherPopupMenu(v)
+                                        || isGradientBlurView(v) || isFloatingVolumeProgress(v)
+                                        || isVolumeSubControl(resolveAreaForView(v), v))) {
+                                    return chain.proceed();
+                                }
                                 if ((lvl & 12) != 12) {
                                     return chain.proceed(new Object[]{chain.getArg(0), lvl | 12});
                                 }
@@ -1903,16 +2070,20 @@ final class SystemGlass {
                 if (gf == null) return;
             }
             boolean isVibrancy = gf.vibrancyType != null && gf.vibrancyType.getInt(geo) != 0;
-            boolean isLiquidFusion = gf.hasLiquidFusion != null && gf.hasLiquidFusion.getBoolean(geo);
+            View curV = currentView.get();
+            boolean isLiquidFusion = (gf.hasLiquidFusion != null && gf.hasLiquidFusion.getBoolean(geo))
+                    || isLauncherPopupMenu(curV);
+            boolean isGradGeo = (gf.useBlurLayersX != null && gf.useBlurLayersX.getBoolean(geo))
+                    || (gf.useBlurLayersY != null && gf.useBlurLayersY.getBoolean(geo))
+                    || isGradientBlurView(curV);
             if (gf.blurLevel != null) {
                 int cur = gf.blurLevel.getInt(geo);
-                // NEVER overwrite Vibrancy blurLevel (bit 1 = 2, used by VivoVolumeSeekbarProgress & icons)
-                // or LiquidFusion blurLevel (used by Launcher2 PopupFusionLayout)!
-                if (!isVibrancy && !isLiquidFusion && (cur & 2) == 0 && (cur & 12) != 12) {
+                // NEVER overwrite Vibrancy blurLevel (bit 1 = 2), LiquidFusion, or GradientBlur!
+                if (!isVibrancy && !isLiquidFusion && !isGradGeo && (cur & 2) == 0 && (cur & 12) != 12) {
                     gf.blurLevel.setInt(geo, cur | 12);
                 }
             }
-            if (!isVibrancy && !isLiquidFusion && gf.optKawase != null && !gf.optKawase.getBoolean(geo)) {
+            if (!isVibrancy && !isLiquidFusion && !isGradGeo && gf.optKawase != null && !gf.optKawase.getBoolean(geo)) {
                 gf.optKawase.setBoolean(geo, true);
             }
             if (gf.scale != null) {
@@ -1934,10 +2105,10 @@ final class SystemGlass {
             implHqGenCache.put(impl, gen);
         }
         // Never overwrite Vibrancy blurLevel=2 on floating Volume slider fill/sub-controls
-        // or LiquidFusion blurLevel on Launcher2 PopupFusionLayout root!
+        // or LiquidFusion blurLevel on Launcher2 PopupFusionLayout / shortcut popup menus!
         View v = getViewFromImpl(impl);
         if (v != null && (isFloatingVolumeProgress(v) || isVolumeSubControl(resolveAreaForView(v), v)
-                || isPopupFusionRoot(v))) {
+                || isPopupFusionRoot(v) || isLauncherPopupMenu(v) || isGradientBlurView(v))) {
             try {
                 if (mSetMaterialUseNpu != null) mSetMaterialUseNpu.invoke(impl, false);
             } catch (Throwable ignored) {}
@@ -1989,21 +2160,29 @@ final class SystemGlass {
                                     watchAttach(view);
                                 }
                                 boolean dark = isGlassStyle(style) ? isDarkGlassStyle(style, view) : isDarkFrostedStyle(style);
+                                boolean gradBlur = isGradientBlurView(view);
                                 boolean popupOverlay = isPopupOrTipsOverlay(view);
                                 boolean sensitive = isSensitiveDialogOrBiometric(view, area);
-                                boolean willGlass = isGlassStyle(style)
-                                        || (!popupOverlay && shouldUpgradeBlurFor(area));
+                                boolean willGlass = !gradBlur && (isGlassStyle(style)
+                                        || (!popupOverlay && shouldUpgradeBlurFor(area)));
                                 if (isAreaActive(area)) {
                                     Params p = paramsFor(area);
                                     boolean ccSlider = isCcSliderProgress(view);
                                     boolean ccTrack = !ccSlider && isCcSliderTrack(view);
-                                    if (willGlass && !sensitive && !ccSlider) {
-                                        pushExtraOptics(impl, area, dark, !isGlassStyle(style), p);
+                                    boolean floatVol = isFloatingVolumeProgress(view);
+                                    boolean volSub = isVolumeSubControl(area, view);
+                                    boolean launcherPop = isLauncherPopupMenu(view);
+                                    if (!floatVol && !volSub) {
+                                        if (willGlass && !sensitive && !ccSlider && area != Area.VOLUME) {
+                                            pushExtraOptics(impl, area, dark, !isGlassStyle(style), p);
+                                        }
+                                        if (!ccSlider && !ccTrack && area != Area.VOLUME && !launcherPop) {
+                                            pushBackdropLightToImpl(impl, ct, dark, isFullScreenBackdrop(impl, view), p);
+                                        }
+                                        if (!gradBlur && !launcherPop) {
+                                            pushHighResQualityToImpl(impl);
+                                        }
                                     }
-                                    if (!ccSlider && !ccTrack) {
-                                        pushBackdropLightToImpl(impl, ct, dark, isFullScreenBackdrop(impl, view), p);
-                                    }
-                                    pushHighResQualityToImpl(impl);
                                 }
                             } else if (style < 0) {
                                 if (!Boolean.TRUE.equals(replaying.get())) {
@@ -2027,13 +2206,488 @@ final class SystemGlass {
         return clamp(1.0f - gBgZoomAmount, 0.85f, 1.0f);
     }
 
-    /** Hook SystemUI backdrop blur & zoom (VivoDynamicBlurBg + NotificationShadeDepthController). */
+    /** Hook SystemUI backdrop blur, zoom, and upper notification gradient blur. */
     void installSysui(ClassLoader cl) {
         if (cl == null) return;
         hookDynamicBlurBg(cl, "SystemUI",
                 "com.vivo.systemui.statusbar.panel.background.VivoDynamicBlurBg",
                 "com.vivo.systemui.statusbar.blur.VivoDynamicBlurBg");
         hookShadeDepthZoom(cl);
+        installOriginUiBlurHooks(cl);
+
+        try {
+            Class<?> htCls = cl.loadClass("com.vivo.blur.VivoHeaderTopBlurViewController");
+            final Field fBlurView = findField(htCls, "mBlurView");
+            if (fBlurView != null) {
+                for (Constructor<?> ctor : htCls.getDeclaredConstructors()) {
+                    ctor.setAccessible(true);
+                    module.hook(ctor)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object r = chain.proceed();
+                                Object v = fBlurView.get(chain.getThisObject());
+                                if (v instanceof View) GRADIENT_BLUR_VIEWS.put((View) v, Boolean.TRUE);
+                                return r;
+                            });
+                }
+                for (Method m : htCls.getDeclaredMethods()) {
+                    if (m.isSynthetic() || m.isBridge() || Modifier.isAbstract(m.getModifiers())) continue;
+                    String mn = m.getName();
+                    if (!"invalidateBlur".equals(mn) && !mn.startsWith("init") && !mn.startsWith("set")) continue;
+                    m.setAccessible(true);
+                    module.hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object bv = fBlurView.get(chain.getThisObject());
+                                if (bv instanceof View) GRADIENT_BLUR_VIEWS.put((View) bv, Boolean.TRUE);
+                                Object r = chain.proceed();
+                                Object bv2 = fBlurView.get(chain.getThisObject());
+                                if (bv2 instanceof View) GRADIENT_BLUR_VIEWS.put((View) bv2, Boolean.TRUE);
+                                return r;
+                            });
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "VivoHeaderTopBlurViewController hook skipped: " + t.getMessage());
+        }
+
+        try {
+            Class<?> nbcCls = cl.loadClass("com.vivo.blur.VivoNotificationBlurController");
+            final Field fHolder = findField(nbcCls, "mPanelViewHolder");
+            for (String mName : new String[]{"supportNormalMaterialBlur", "supportBlurBackground"}) {
+                Method m = findMethod(nbcCls, mName);
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            if (Boolean.FALSE.equals(r) && masterOn && isAreaActive(Area.SHADE)) {
+                                if (fHolder == null) return true;
+                                Object holder = fHolder.get(chain.getThisObject());
+                                if (holder instanceof View && ((View) holder).getWindowVisibility() == View.VISIBLE) {
+                                    return true;
+                                }
+                            }
+                            return r;
+                        });
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "VivoNotificationBlurController hook skipped: " + t.getMessage());
+        }
+
+        try {
+            Class<?> sysOacCls = cl.loadClass("com.vivo.systemui.animation.OriginOSAnimationController");
+            Method mLvl = findMethod(sysOacCls, "getGlassMaterialLevel");
+            if (mLvl != null) {
+                mLvl.setAccessible(true);
+                module.hook(mLvl)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            if (inVolumeHook.get() > 0 && masterOn && isAreaActive(Area.VOLUME)) {
+                                // Verified in VivoVolumeDialogImpl: 0 = full native Liquid Glass (style 421), 1 = medium (422/424), 2 = legacy non-glass fallback!
+                                return 0;
+                            }
+                            return r;
+                        });
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean shouldEnableOriginBlur() {
+        return masterOn && (isSysuiLike
+                ? (isAreaActive(Area.SHADE) || isAreaActive(Area.CC) || isAreaActive(Area.VOLUME) || isAreaActive(Area.LOCKSCREEN))
+                : isAreaActive(defaultArea));
+    }
+
+    /** Hook OriginUI global theme & blur gates so OriginOS apps & SystemUI keep progressive blur under .itz themes. */
+    void installOriginUiBlurHooks(ClassLoader cl) {
+        if (cl == null) return;
+        synchronized (originUiHookedLoaders) {
+            if (!originUiHookedLoaders.add(cl)) return;
+        }
+        int hits = 0;
+
+        boolean foundUnobfTheme = false;
+        try {
+            Class<?> gtCls = cl.loadClass("com.originui.core.utils.VGlobalThemeUtils");
+            foundUnobfTheme = true;
+            for (String mn : new String[]{"isApplyGlobalTheme", "isApplyGlobalThemeDirect", "getApplyGlobalTheme"}) {
+                Method m = findMethod(gtCls, mn, Context.class);
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> shouldEnableOriginBlur() ? Boolean.FALSE : chain.proceed());
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        if (!foundUnobfTheme) {
+            try {
+                Class<?> pCls = cl.loadClass("com.originui.core.utils.p");
+                boolean hasStaticMethod = false;
+                boolean hasStaticWeakRef = false;
+                for (Field f : pCls.getDeclaredFields()) {
+                    if (!Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getType() == Method.class) hasStaticMethod = true;
+                    if (f.getType() == WeakReference.class) hasStaticWeakRef = true;
+                }
+                if (hasStaticMethod && hasStaticWeakRef) {
+                    for (String mn : new String[]{"b", "g"}) {
+                        Method m = findMethod(pCls, mn, Context.class);
+                        if (m == null || m.getReturnType() != boolean.class) continue;
+                        m.setAccessible(true);
+                        module.hook(m)
+                                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .intercept(chain -> shouldEnableOriginBlur() ? Boolean.FALSE : chain.proceed());
+                        hits++;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        for (String clsName : new String[]{"com.originui.core.utils.VBlurUtils", "com.originui.core.utils.h"}) {
+            try {
+                Class<?> vbCls = cl.loadClass(clsName);
+                if (clsName.endsWith("VBlurUtils")) {
+                    for (Method m : new Method[]{
+                            findMethod(vbCls, "getGlobalBlurEnabled"),
+                            findMethod(vbCls, "getGlobalBlurEnabled", Context.class)
+                    }) {
+                        if (m == null) continue;
+                        m.setAccessible(true);
+                        module.hook(m)
+                                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .intercept(chain -> shouldEnableOriginBlur() ? Boolean.TRUE : chain.proceed());
+                        hits++;
+                    }
+                }
+                for (Method m : vbCls.getDeclaredMethods()) {
+                    if (!Modifier.isStatic(m.getModifiers()) || m.getParameterCount() != 12) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts[0] == Context.class && pts[1] == View.class && pts[2] == int.class
+                            && pts[4] == boolean.class && pts[5] == boolean.class
+                            && pts[6] == boolean.class && pts[7] == boolean.class
+                            && pts[8] == int.class && pts[9] == int.class && pts[10] == int.class) {
+                        m.setAccessible(true);
+                        module.hook(m)
+                                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .intercept(chain -> {
+                                    if (!shouldEnableOriginBlur()) return chain.proceed();
+                                    Object[] args = new Object[12];
+                                    for (int i = 0; i < 12; i++) args[i] = chain.getArg(i);
+                                    args[5] = Boolean.TRUE;
+                                    args[6] = Boolean.FALSE;
+                                    if (args[1] instanceof View && isGradientBlurView((View) args[1])) {
+                                        args[7] = Boolean.FALSE;
+                                    }
+                                    return chain.proceed(args);
+                                });
+                        hits++;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            Class<?> vblCls = cl.loadClass("com.originui.core.blur.VBlurLinearLayout");
+            final Field fGlobalTheme = findField(vblCls, "mIsGlobalTheme");
+            for (Constructor<?> ctor : vblCls.getDeclaredConstructors()) {
+                ctor.setAccessible(true);
+                module.hook(ctor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            Object self = chain.getThisObject();
+                            if (self instanceof View) GRADIENT_BLUR_VIEWS.put((View) self, Boolean.TRUE);
+                            if (fGlobalTheme != null && self != null && shouldEnableOriginBlur()) {
+                                try { fGlobalTheme.setBoolean(self, false); } catch (Throwable ignored) {}
+                            }
+                            return r;
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        if (hits > 0) {
+            Log.i(TAG, "OriginUI blur hooks (" + hits + ") installed in " + processName);
+        }
+    }
+
+    private void styleLauncherPopupDividersOnly(View root, boolean dark) {
+        if (root == null) return;
+        try {
+            // Soften harsh opaque divider hairlines inside popup menus without touching PopupFusionLayout or text colors
+            int h = root.getHeight();
+            int lpH = root.getLayoutParams() != null ? root.getLayoutParams().height : -99;
+            if (!(root instanceof TextView) && !(root instanceof ImageView) && !(root instanceof ViewGroup)
+                    && ((h > 0 && h <= 6) || (lpH > 0 && lpH <= 6))) {
+                root.setBackgroundColor(dark ? 0x22FFFFFF : 0x16000000);
+                return;
+            }
+            if (root instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) root;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    styleLauncherPopupDividersOnly(vg.getChildAt(i), dark);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void unclipOpenFolderContainer(View v) {
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup vg = (ViewGroup) v;
+        vg.setClipChildren(false);
+        vg.setClipToPadding(false);
+        Object p = vg.getParent();
+        if (p instanceof ViewGroup && p.getClass().getName().toLowerCase(Locale.US).contains("folder")) {
+            ((ViewGroup) p).setClipChildren(false);
+            ((ViewGroup) p).setClipToPadding(false);
+        }
+    }
+
+    /** Hook Launcher2 open folder & long-press shortcut popups ONLY (never closed FolderIcon or dock). */
+    void installLauncher(ClassLoader cl) {
+        if (cl == null) return;
+        synchronized (launcherHookedLoaders) {
+            if (!launcherHookedLoaders.add(cl)) return;
+        }
+        installOriginUiBlurHooks(cl);
+        int hits = 0;
+
+        try {
+            Class<?> lemCls = cl.loadClass("com.bbk.launcher2.environment.LauncherEnvironmentManagerMain");
+            // j9() = whole-theme (.itz) gate; T() = non-workspace/open-folder gate inside g2() & ArrowPopup.v0().
+            // Returning FALSE strictly inside inLauncherPopupScope lets PopupFusionLayout use native Liquid Glass
+            // both on Home Screen and inside Open Folders (where PopupFusionLayout.Y0() switches to contentType=1)!
+            for (String mn : new String[]{"j9", "T"}) {
+                Method m = findMethod(lemCls, mn);
+                if (m != null && m.getReturnType() == boolean.class) {
+                    m.setAccessible(true);
+                    module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> (inLauncherPopupScope.get() > 0 && masterOn && isAreaActive(Area.LAUNCHER))
+                                    ? Boolean.FALSE : chain.proceed());
+                    hits++;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> mjCls = cl.loadClass("m4.j");
+            for (String mn : new String[]{"s", "t"}) {
+                Method m = findMethod(mjCls, mn);
+                if (m == null || m.getReturnType() != boolean.class) continue;
+                m.setAccessible(true);
+                module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> (inLauncherPopupScope.get() > 0 && masterOn && isAreaActive(Area.LAUNCHER))
+                                ? Boolean.TRUE : chain.proceed());
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> cdCls = cl.loadClass("c9.d");
+            Method ms = findMethod(cdCls, "s");
+            if (ms != null && ms.getReturnType() == boolean.class) {
+                ms.setAccessible(true);
+                module.hook(ms).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> (inLauncherPopupScope.get() > 0 && masterOn && isAreaActive(Area.LAUNCHER))
+                                ? Boolean.TRUE : chain.proceed());
+                hits++;
+            }
+            Method mo = findMethod(cdCls, "o");
+            if (mo != null && mo.getReturnType() == int.class) {
+                mo.setAccessible(true);
+                module.hook(mo).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            if (inLauncherPopupScope.get() > 0 && masterOn && isAreaActive(Area.LAUNCHER)) {
+                                // Verified in Launcher2 c9.d: o()==0 is full native Liquid Glass, o()==1 is medium, o()==2 is non-glass fallback!
+                                return 0;
+                            }
+                            return r;
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> apCls = cl.loadClass("com.bbk.launcher2.launcherBasic.popup.ArrowPopup");
+            for (Method m : new Method[]{
+                    findLauncherMethod(apCls, "v0", Rect.class),
+                    findLauncherMethod(apCls, "q0"),
+                    findLauncherMethod(apCls, "p1", boolean.class, float.class)
+            }) {
+                if (m == null) continue;
+                final boolean styleDividers = "v0".equals(m.getName());
+                m.setAccessible(true);
+                module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inLauncherPopupScope.set(inLauncherPopupScope.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (styleDividers && masterOn && isAreaActive(Area.LAUNCHER) && chain.getThisObject() instanceof View) {
+                                    View rootV = (View) chain.getThisObject();
+                                    styleLauncherPopupDividersOnly(rootV, isDarkMode(rootV));
+                                }
+                                return r;
+                            } finally { inLauncherPopupScope.set(inLauncherPopupScope.get() - 1); }
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> pflCls = cl.loadClass("com.bbk.launcher2.launcherBasic.popup.PopupFusionLayout");
+            Method mX0 = findLauncherMethod(pflCls, "x0");
+            if (mX0 != null) {
+                mX0.setAccessible(true);
+                module.hook(mX0).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inLauncherPopupScope.set(inLauncherPopupScope.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inLauncherPopupScope.set(inLauncherPopupScope.get() - 1); }
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> fvCls = cl.loadClass("com.bbk.launcher2.launcherBasic.shortcut.PopupContainerFunctionView");
+            for (Method m : new Method[]{
+                    findLauncherMethod(fvCls, "a"),
+                    findLauncherMethod(fvCls, "onFinishInflate"),
+                    findLauncherMethod(fvCls, "onAttachedToWindow")
+            }) {
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inLauncherPopupScope.set(inLauncherPopupScope.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (masterOn && isAreaActive(Area.LAUNCHER) && chain.getThisObject() instanceof View) {
+                                    View v = (View) chain.getThisObject();
+                                    styleLauncherPopupDividersOnly(v, isDarkMode(v));
+                                }
+                                return r;
+                            } finally { inLauncherPopupScope.set(inLauncherPopupScope.get() - 1); }
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> cdsCls = cl.loadClass("com.bbk.launcher2.launcherBasic.shortcut.CustomDeepShortcutView");
+            for (Method m : cdsCls.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge()) continue;
+                String mn = m.getName();
+                if (!("o".equals(mn) && m.getParameterCount() == 0)
+                        && !("p".equals(mn) && m.getParameterCount() == 0)
+                        && !("onAttachedToWindow".equals(mn) && m.getParameterCount() == 0)
+                        && !("r".equals(mn) && m.getParameterCount() == 4)
+                        && !("l".equals(mn) && m.getParameterCount() >= 5)) {
+                    continue;
+                }
+                m.setAccessible(true);
+                module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inLauncherPopupScope.set(inLauncherPopupScope.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (masterOn && isAreaActive(Area.LAUNCHER) && chain.getThisObject() instanceof View) {
+                                    View v = (View) chain.getThisObject();
+                                    styleLauncherPopupDividersOnly(v, isDarkMode(v));
+                                }
+                                return r;
+                            } finally { inLauncherPopupScope.set(inLauncherPopupScope.get() - 1); }
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> ofcCls = cl.loadClass("com.bbk.launcher2.folder.OriginFolderCellLayout");
+            Method mLay = findLauncherMethod(ofcCls, "onLayout", boolean.class, int.class, int.class, int.class, int.class);
+            if (mLay != null) {
+                mLay.setAccessible(true);
+                module.hook(mLay).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            if (masterOn && isAreaActive(Area.LAUNCHER) && chain.getThisObject() instanceof View) {
+                                unclipOpenFolderContainer((View) chain.getThisObject());
+                            }
+                            return r;
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        for (String fc : new String[]{
+                "com.bbk.launcher2.folder.OriginFolderMain",
+                "com.bbk.launcher2.folder.FolderMain"
+        }) {
+            try {
+                Class<?> fmCls = cl.loadClass(fc);
+                for (Method m : new Method[]{findLauncherMethod(fmCls, "onFinishInflate"), findLauncherMethod(fmCls, "onAttachedToWindow")}) {
+                    if (m == null) continue;
+                    m.setAccessible(true);
+                    module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                inLauncherPopupScope.set(inLauncherPopupScope.get() + 1);
+                                try {
+                                    Object r = chain.proceed();
+                                    if (masterOn && isAreaActive(Area.LAUNCHER) && chain.getThisObject() instanceof View) {
+                                        View v = (View) chain.getThisObject();
+                                        unclipOpenFolderContainer(v);
+                                        if (v instanceof ViewGroup) {
+                                            ViewGroup vg = (ViewGroup) v;
+                                            for (int i = 0; i < vg.getChildCount(); i++) {
+                                                unclipOpenFolderContainer(vg.getChildAt(i));
+                                            }
+                                        }
+                                    }
+                                    return r;
+                                } finally { inLauncherPopupScope.set(inLauncherPopupScope.get() - 1); }
+                            });
+                    hits++;
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            Class<?> dbvCls = cl.loadClass("com.bbk.launcher2.ui.blur.NewVivoDynamicBlurView");
+            final Field fScrim = findField(dbvCls, "b");
+            Method mRad = findMethod(dbvCls, "setVivoBlurRadius", float.class);
+            if (mRad != null) {
+                mRad.setAccessible(true);
+                module.hook(mRad).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inLauncherPopupScope.set(inLauncherPopupScope.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (masterOn && isAreaActive(Area.LAUNCHER) && chain.getThisObject() instanceof View) {
+                                    View v = (View) chain.getThisObject();
+                                    if (fScrim != null && fScrim.get(v) instanceof ColorDrawable) {
+                                        ColorDrawable cd = (ColorDrawable) fScrim.get(v);
+                                        int cap = isDarkMode(v) ? 88 : 40;
+                                        if (cd.getAlpha() > cap) {
+                                            cd.setAlpha(cap);
+                                            v.invalidate();
+                                        }
+                                    }
+                                }
+                                return r;
+                            } finally { inLauncherPopupScope.set(inLauncherPopupScope.get() - 1); }
+                        });
+                hits++;
+            }
+        } catch (Throwable ignored) {}
+
+        Log.i(TAG, "Launcher2 open-folder & popup hooks (" + hits + ") installed");
     }
 
     private boolean hookDynamicBlurBg(ClassLoader cl, String label, String... candidates) {
@@ -2186,73 +2840,277 @@ final class SystemGlass {
         boolean bgOk = hookDynamicBlurBg(cl, "SystemUIPlugin",
                 "com.vivo.systemuiplugin.systemui.statusbar.panel.background.VivoDynamicBlurBg",
                 "com.vivo.systemuiplugin.systemui.statusbar.blur.VivoDynamicBlurBg");
-        if (volHookInstalled) return bgOk || true;
+        installOriginUiBlurHooks(cl);
         try {
-            final Class<?> cls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeSeekbarProgress");
-            fVolPaint = findField(cls, "mProgressPaint");
-            fVolIsGray = findField(cls, "mIsGray");
-            mVolGetColor = findMethod(cls, "getProgressColor", boolean.class);
-
-            Method mInit = findMethod(cls, "initPaint");
-            if (mInit != null && !mInit.isSynthetic() && !mInit.isBridge()) {
-                module.hook(mInit)
+            Class<?> beaCls = cl.loadClass("com.vivo.systemuiplugin.systemui.qs.utils.effect.BlurEffectApplier");
+            Method mGrad = findMethod(beaCls, "applyGradientBlur", View.class);
+            if (mGrad != null) {
+                mGrad.setAccessible(true);
+                module.hook(mGrad)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            Object r = chain.proceed();
-                            Object self = chain.getThisObject();
-                            if (cls.isInstance(self) && self instanceof View) {
-                                View v = (View) self;
-                                synchronized (volProgressViews) { volProgressViews.put(v, Boolean.TRUE); }
-                                tuneVolumeProgressPaint(v);
+                            if (chain.getArg(0) instanceof View) {
+                                GRADIENT_BLUR_VIEWS.put((View) chain.getArg(0), Boolean.TRUE);
                             }
-                            return r;
+                            return chain.proceed();
                         });
             }
-
-            Method mColor = findMethod(cls, "setSeekbarProgressColor", boolean.class);
-            if (mColor != null && !mColor.isSynthetic() && !mColor.isBridge()) {
-                module.hook(mColor)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object r = chain.proceed();
-                            Object self = chain.getThisObject();
-                            if (cls.isInstance(self) && self instanceof View) {
-                                View v = (View) self;
-                                synchronized (volProgressViews) { volProgressViews.put(v, Boolean.TRUE); }
-                                tuneVolumeProgressPaint(v);
-                            }
-                            return r;
-                        });
+        } catch (Throwable ignored) {}
+        if (!qsColorHookInstalled) {
+            try {
+                Class<?> qsUtilsCls = cl.loadClass("com.vivo.systemuiplugin.systemui.qs.utils.QsUtils");
+                Method mColorBlur = findMethod(qsUtilsCls, "colorSupportBlur", int.class, android.content.Context.class);
+                if (mColorBlur != null) {
+                    module.hook(mColorBlur)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                if (masterOn && isAreaActive(Area.CC)) {
+                                    return true;
+                                }
+                                return chain.proceed();
+                            });
+                    qsColorHookInstalled = true;
+                    Log.i(TAG, "SystemGlass QsUtils.colorSupportBlur hooked in SystemUIPlugin");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "QsUtils.colorSupportBlur hook skipped: " + t.getMessage());
             }
-
+        }
+        if (volHookInstalled) return bgOk || qsColorHookInstalled || true;
+        try {
+            // Keep Volume bar 100% default stock OriginOS (native liquid blur, native vibrancy filler bar,
+            // native expanded grooves, native ringer button & icons — NO custom drawables, strokes, or paint overrides)
+            // while bypassing .itz whole-theme suppression so native liquid blur always works like normal!
+            hookVolumeThemeAndPanel(cl);
             volHookInstalled = true;
-            String msg = "SystemGlass VivoVolumeSeekbarProgress hooked";
+            String msg = "SystemGlass default native Volume Liquid Blur hooks installed";
             Log.i(TAG, msg);
             try { module.log(Log.INFO, TAG, msg); } catch (Throwable ignored) {}
             return true;
         } catch (Throwable t) {
-            Log.w(TAG, "VivoVolumeSeekbarProgress hook skipped: " + t.getMessage());
+            Log.w(TAG, "Volume native Liquid Blur hooks skipped: " + t.getMessage());
             return bgOk;
         }
     }
 
-    private void tuneVolumeProgressPaint(View v) {
-        if (v == null || fVolPaint == null || mVolGetColor == null) return;
+    private void hookVolumeThemeAndPanel(ClassLoader cl) {
         try {
-            Paint paint = (Paint) fVolPaint.get(v);
-            if (paint == null) return;
-            boolean gray = fVolIsGray != null && fVolIsGray.getBoolean(v);
-            int stockColor = (Integer) mVolGetColor.invoke(v, gray);
-            if (isAreaActive(Area.VOLUME)) {
-                boolean dark = isDarkMode(v);
-                int fillRgb = computeSliderFillRgb(dark);
-                // Keep stencil alpha = 255 so HWUI vibrancyEffect's uOpacity[0] (gSliderFillOpacity)
-                // directly controls fill bar transparency 0%..100% with exact 1:1 precision!
-                paint.setColor(Color.argb(255, Color.red(fillRgb), Color.green(fillRgb), Color.blue(fillRgb)));
-            } else {
-                paint.setColor(stockColor);
+            Class<?> fcCls = cl.loadClass("com.vivo.systemuiplugin.systemui.statusbar.utils.FunctionConfig");
+            Method mWhole = findMethod(fcCls, "isWholeThemeStyle", Context.class);
+            if (mWhole != null) {
+                mWhole.setAccessible(true);
+                module.hook(mWhole)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> (inVolumeHook.get() > 0 && masterOn && isAreaActive(Area.VOLUME))
+                                ? Boolean.FALSE : chain.proceed());
             }
-            v.invalidate();
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> oacCls = cl.loadClass("com.vivo.systemuiplugin.systemui.animation.OriginOSAnimationController");
+            Method mLvl = findMethod(oacCls, "getGlassMaterialLevel");
+            if (mLvl != null) {
+                mLvl.setAccessible(true);
+                module.hook(mLvl)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object r = chain.proceed();
+                            if (inVolumeHook.get() > 0 && masterOn && isAreaActive(Area.VOLUME)) {
+                                // Verified in VivoVolumeDialogImpl: 0 = full native Liquid Glass, 1 = medium, 2 = non-glass fallback
+                                return 0;
+                            }
+                            return r;
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> vuCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeUtils");
+            final Field fNewWhole = findField(vuCls, "mIsNewWholeTheme");
+            for (Constructor<?> ctor : vuCls.getDeclaredConstructors()) {
+                ctor.setAccessible(true);
+                module.hook(ctor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (masterOn && isAreaActive(Area.VOLUME) && fNewWhole != null) {
+                                    fNewWhole.setBoolean(chain.getThisObject(), false);
+                                }
+                                return r;
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+            Method mSetWhole = findMethod(vuCls, "setNewWholeThemeAndColor");
+            if (mSetWhole != null) {
+                mSetWhole.setAccessible(true);
+                module.hook(mSetWhole)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (masterOn && isAreaActive(Area.VOLUME) && fNewWhole != null) {
+                                    fNewWhole.setBoolean(chain.getThisObject(), false);
+                                }
+                                return r;
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> ctrlCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeDialogController");
+            for (String mn : new String[]{
+                    "isEnableForGlassOrBlur", "isEnableForGlassOrBlurForRow",
+                    "isEnableForGlassOrBlurAndIsNotWholeThemeStyle", "isSupportGlassOrBlur"
+            }) {
+                Method m = findMethod(ctrlCls, mn);
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> (masterOn && isAreaActive(Area.VOLUME)) ? Boolean.TRUE : chain.proceed());
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> dlgCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeDialogImpl");
+            mVolResetAllView = findVolumeMethod(dlgCls, "resetAllView");
+            for (Constructor<?> ctor : dlgCls.getDeclaredConstructors()) {
+                ctor.setAccessible(true);
+                module.hook(ctor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                Object r = chain.proceed();
+                                if (chain.getThisObject() != null) synchronized (volDialogImpls) { volDialogImpls.put(chain.getThisObject(), Boolean.TRUE); }
+                                return r;
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+            for (Method m : dlgCls.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge() || Modifier.isAbstract(m.getModifiers()) || Modifier.isNative(m.getModifiers())) continue;
+                String mn = m.getName();
+                if (!"resetAllView".equals(mn) && !mn.contains("Ringer") && !mn.contains("ringer")
+                        && !"initDialog".equals(mn) && !"showH".equals(mn) && !"getHeadTextColor".equals(mn)) {
+                    continue;
+                }
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object self = chain.getThisObject();
+                            if (self != null) synchronized (volDialogImpls) { volDialogImpls.put(self, Boolean.TRUE); }
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> expCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeDialogImpl$ExpandableDialog");
+            for (Method m : new Method[]{
+                    findVolumeMethod(expCls, "changeVolumeBackground"),
+                    findVolumeMethod(expCls, "setDialogRowsViewTextColor"),
+                    findVolumeMethod(expCls, "initDialog")
+            }) {
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> sfCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeScaleFrameForNew");
+            for (Method m : sfCls.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge() || Modifier.isAbstract(m.getModifiers()) || Modifier.isNative(m.getModifiers())) continue;
+                String mn = m.getName();
+                if (!"resetView".equals(mn) && !"onFinishInflate".equals(mn) && !"onAttachedToWindow".equals(mn)
+                        && !mn.startsWith("update") && !mn.startsWith("setRinger") && !mn.startsWith("init")) {
+                    continue;
+                }
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> sbBgCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeSeekbarBackground");
+            if (fVolIsBriefSeekbar == null) fVolIsBriefSeekbar = findField(sbBgCls, "mIsBriefSeekbar");
+            for (Method m : new Method[]{
+                    findVolumeMethod(sbBgCls, "resetView"),
+                    findVolumeMethod(sbBgCls, "onFinishInflate"),
+                    findVolumeMethod(sbBgCls, "onAttachedToWindow")
+            }) {
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> progCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeSeekbarProgress");
+            for (Method m : new Method[]{
+                    findVolumeMethod(progCls, "resetView"),
+                    findVolumeMethod(progCls, "onFinishInflate"),
+                    findVolumeMethod(progCls, "onAttachedToWindow")
+            }) {
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> sbCls = cl.loadClass("com.vivo.systemuiplugin.systemui.volume.VivoVolumeSeekbar");
+            for (Method m : new Method[]{
+                    findVolumeMethod(sbCls, "resetView"),
+                    findVolumeMethod(sbCls, "setVibrancyEffectForIcon")
+            }) {
+                if (m == null) continue;
+                m.setAccessible(true);
+                module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            inVolumeHook.set(inVolumeHook.get() + 1);
+                            try {
+                                return chain.proceed();
+                            } finally { inVolumeHook.set(inVolumeHook.get() - 1); }
+                        });
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -2288,6 +3146,11 @@ final class SystemGlass {
                     boolean ccSliderTrack = !ccSlider && isCcSliderTrack(view);
                     boolean floatVol = isFloatingVolumeProgress(view);
                     boolean volSub = isVolumeSubControl(area, view);
+                    // Keep Volume filler bar (VivoVolumeSeekbarProgress) & expanded grooves/icons 100% default stock OriginOS!
+                    if (floatVol || volSub) {
+                        return chain.proceed();
+                    }
+                    boolean gradBlur = isGradientBlurView(view);
                     boolean fullBg = isFullScreenBackdrop(impl, view);
                     boolean shadeBg = isNotificationShadeBackdrop(impl, view, area);
                     boolean launcherFolderBg = fullBg && area == Area.LAUNCHER && isLauncherFolderBackdrop(view);
@@ -2295,21 +3158,14 @@ final class SystemGlass {
                     boolean popupTips = !fullBg && isPopupOrTipsOverlay(view);
                     boolean launcherPopup = !fullBg && isLauncherPopupMenu(view);
                     boolean popupFusionRoot = launcherPopup && isPopupFusionRoot(view);
-                    boolean launcherPopupChild = launcherPopup && !popupFusionRoot;
                     boolean ccMedia = !fullBg && !ccSlider && !ccSliderTrack && isCcMediaCard(area, view);
-                    boolean activeOpaque = !fullBg && !volSub && !ccSliderTrack && isActiveOpaqueCustom(area, view, raw);
-                    boolean areaUpg = launcherPopupChild || (ccMedia ? qsMusicGlass : shouldUpgradeBlurFor(area));
-                    // IMPORTANT:
-                    //  - NEVER call setGlassEffectCustomized on ProgressView, VivoVolumeSeekbarProgress,
-                    //    or Volume panel slider tracks/mute buttons (prevents background bleed & square corners!)
-                    //  - NEVER call setGlassEffectCustomized on full-screen backdrops (contentType == 3 or Launcher dynamic bg blur)
-                    //  - NEVER force mNeedGlassEffect onto HW-underlay PopupWindow/VTips overlays (triggers fallbackRendering -> 0px blur!)
-                    //  - NEVER overwrite PopupFusionLayout root's native LiquidFusion, DO upgrade its non-fusion child cards inside open folders!
-                    boolean promoteToGlass = (!ccSlider && !floatVol && !volSub && !fullBg && !sensitive && !popupTips && !popupFusionRoot)
+                    boolean activeOpaque = !fullBg && !gradBlur && !ccSliderTrack && isActiveOpaqueCustom(area, view, raw);
+                    boolean areaUpg = ccMedia ? qsMusicGlass : shouldUpgradeBlurFor(area);
+                    boolean promoteToGlass = (!ccSlider && !gradBlur && !fullBg && !sensitive && !popupTips && !launcherPopup && area != Area.VOLUME)
                             && ((activeGlass && activeOpaque) || (areaUpg && !activeOpaque));
                     boolean dark = isDarkMode(view);
                     Object[] mod = scaleCustomArgs(raw, has3Masks, area, p, activeOpaque && activeGlass,
-                            ccSlider, ccSliderTrack, floatVol, volSub, shadeBg, launcherFolderBg, fullBg, sensitive, launcherPopup, dark);
+                            ccSlider, ccSliderTrack, false, false, gradBlur, shadeBg, launcherFolderBg, fullBg, sensitive, launcherPopup, dark);
                     custDepth.set(custDepth.get() + 1);
                     try {
                         Object r = chain.proceed(mod);
@@ -2318,10 +3174,10 @@ final class SystemGlass {
                         } else {
                             maybeClearUpgradedCustomGlass(impl, view);
                         }
-                        if (!ccSlider && !ccSliderTrack && !floatVol && !volSub && !fullBg) {
+                        if (!ccSlider && !ccSliderTrack && !gradBlur && !fullBg && !launcherPopup && area != Area.VOLUME) {
                             pushBackdropLightToImpl(impl, 1, dark, false, p);
                         }
-                        if (!floatVol && !volSub && !popupFusionRoot) {
+                        if (!gradBlur && !popupFusionRoot && !launcherPopup) {
                             pushHighResQualityToImpl(impl);
                         }
                         return r;
@@ -2349,29 +3205,28 @@ final class SystemGlass {
         glassDepth.set(glassDepth.get() + 1);
         try {
             boolean textHeavy = isTextHeavyArea(area);
-            boolean isVol = (area == Area.VOLUME);
             if (mGlassCustom != null) {
-                float baseRefr = isVol ? 32f : (isActiveSurface ? 72f : (textHeavy && !dark ? 64f : 100f));
-                float baseRange = isVol ? 10f : (isActiveSurface ? 22f : (textHeavy && !dark ? 18f : 30f));
-                float maxR = isVol ? 40f : (isActiveSurface ? 115f : (textHeavy && !dark ? 92f : MAX_REFR_INTENSITY));
-                float maxRg = isVol ? 12f : (isActiveSurface ? 32f : (textHeavy && !dark ? 24f : MAX_REFR_RANGE));
+                float baseRefr = isActiveSurface ? 72f : (textHeavy && !dark ? 64f : 100f);
+                float baseRange = isActiveSurface ? 22f : (textHeavy && !dark ? 18f : 30f);
+                float maxR = isActiveSurface ? 115f : (textHeavy && !dark ? 92f : MAX_REFR_INTENSITY);
+                float maxRg = isActiveSurface ? 32f : (textHeavy && !dark ? 24f : MAX_REFR_RANGE);
                 mGlassCustom.invoke(impl,
                         clamp(baseRefr * p.refr, 0f, maxR),
                         clamp(baseRange * p.refrR, 0f, maxRg));
             }
             if (mInnerLight != null) {
-                float baseLight = isVol ? 0.30f : (isActiveSurface ? 0.42f : (dark ? 0.36f : 0.26f));
-                float maxLight = isVol ? 0.45f : (dark ? 0.68f : 0.46f);
+                float baseLight = isActiveSurface ? 0.42f : (dark ? 0.36f : 0.26f);
+                float maxLight = dark ? 0.68f : 0.46f;
                 int baseStrokeW = Math.max(1, Math.min(dark ? 4 : 3, Math.round((dark ? 2.5f : 2.0f) * p.lightW)));
                 mInnerLight.invoke(impl,
                         -1,
                         clamp(baseLight * p.light, 0f, maxLight),
                         0f, -1f, -1f,
                         baseStrokeW,
-                        clamp(0.34f * p.lightSat, 0f, dark ? 0.72f : 0.48f));
+                        clamp(0.34f * p.lightSat, 0f, dark ? 0.76f : 0.54f));
             }
             // Never push chromatic dispersion/lens distortion onto Active ON tiles or Volume panels
-            if (!isActiveSurface && !isVol) {
+            if (!isActiveSurface && area != Area.VOLUME) {
                 pushExtraOptics(impl, area, dark, true, p);
             }
         } catch (Throwable ignored) {
@@ -2401,9 +3256,25 @@ final class SystemGlass {
 
     private Object[] scaleCustomArgs(Object[] raw, boolean is14, Area area, Params p,
                                      boolean isActiveLiquid, boolean isCcSlider, boolean isCcSliderTrack,
-                                     boolean isFloatVol, boolean isVolSub, boolean isShadeBg, boolean isLauncherFolderBg,
+                                     boolean isFloatVol, boolean isVolSub, boolean isGradBlur, boolean isShadeBg, boolean isLauncherFolderBg,
                                      boolean isFullBg, boolean isSensitive, boolean isLauncherPopup, boolean dark) {
         Object[] out = raw.clone();
+
+        if (isGradBlur && !isFullBg) {
+            if (out[0] instanceof Float) {
+                out[0] = computeEffectiveBlur((Float) out[0], computeGradientBlurMult(p), dark, false);
+            }
+            if (out[1] instanceof Float) out[1] = clamp((Float) out[1] * p.sat, -100f, 100f);
+            if (out[3] instanceof Float) out[3] = clamp((Float) out[3] * p.tint, 0f, 1.0f);
+            if (out[6] instanceof Float) out[6] = clamp((Float) out[6] * p.tint, 0f, 1.0f);
+            if (is14) {
+                if (out[9] instanceof Float) out[9] = clamp((Float) out[9] * p.tint, 0f, 1.0f);
+                if (out[11] instanceof Float) out[11] = clamp((Float) out[11] * p.alpha, 0.35f, 1.0f);
+            } else {
+                if (out[8] instanceof Float) out[8] = clamp((Float) out[8] * p.alpha, 0.35f, 1.0f);
+            }
+            return out;
+        }
 
         // Full-screen backdrop blur:
         //  - Notification Center / Control Center shade backdrop (isShadeBg) uses gBgBlur ONLY
@@ -2490,27 +3361,27 @@ final class SystemGlass {
                 out[6] = 0.0f; // Disable stock #121212 dark-burn mask2!
                 out[7] = 0;
                 if (is14) {
-                    out[8] = 0;
-                    out[9] = 0.0f; // Do not override fillOp with a 99% solid third mask
-                    out[10] = 0;
+                    out[8] = fillRgb;
+                    out[9] = 0.99f; // < 1.0f -> triggers exact mix(vibrancy, mask1, fillOp) in libhwui vibrancyEffect!
+                    out[10] = 0;    // SrcOver -> outputs exact B without losing luminance!
                     out[11] = 1.0f;
                 } else {
                     out[8] = 1.0f;
                 }
                 return out;
             } else {
-                float volTint = clamp(p.tint * p.zeroTint, 0.42f, 1.25f);
+                float volTint = clamp(p.tint * p.zeroTint * 0.52f, 0.16f, 0.46f);
                 if (out[3] instanceof Float) {
                     float orig = (Float) out[3];
-                    out[3] = orig > 0.05f ? clamp(orig * volTint, Math.min(orig, 0.40f), 0.90f) : orig;
+                    out[3] = orig > 0.05f ? clamp(orig * volTint, Math.min(orig, 0.16f), 0.46f) : orig;
                 }
                 if (out[6] instanceof Float) {
                     float orig = (Float) out[6];
-                    out[6] = orig > 0.05f ? clamp(orig * volTint, Math.min(orig, 0.40f), 0.88f) : orig;
+                    out[6] = orig > 0.05f ? clamp(orig * volTint, Math.min(orig, 0.16f), 0.46f) : orig;
                 }
                 if (is14 && out[9] instanceof Float) {
                     float orig = (Float) out[9];
-                    out[9] = orig > 0.05f ? clamp(orig * volTint, Math.min(orig, 0.34f), 0.88f) : orig;
+                    out[9] = orig > 0.05f ? clamp(orig * volTint, Math.min(orig, 0.14f), 0.42f) : orig;
                 }
             }
             if (is14 && out[11] instanceof Float) out[11] = clamp((Float) out[11] * p.alpha, 0.82f, 1.0f);
@@ -2529,14 +3400,14 @@ final class SystemGlass {
             if (out[1] instanceof Float) {
                 out[1] = clamp((Float) out[1] * Math.min(p.sat, 1.15f), -100f, 36f);
             }
-            float trackTint = clamp(0.38f + p.tint * 0.55f, 0.36f, 0.92f);
-            if (out[3] instanceof Float) out[3] = clamp((Float) out[3] * trackTint, 0.28f, 0.85f);
-            if (out[6] instanceof Float) out[6] = clamp((Float) out[6] * trackTint, 0.28f, 0.85f);
+            float trackTint = clamp(0.18f + p.tint * 0.62f, 0.16f, 0.88f);
+            if (out[3] instanceof Float) out[3] = clamp((Float) out[3] * trackTint, 0.14f, 0.82f);
+            if (out[6] instanceof Float) out[6] = clamp((Float) out[6] * trackTint, 0.14f, 0.82f);
             if (is14) {
-                if (out[9] instanceof Float) out[9] = clamp((Float) out[9] * trackTint, 0.24f, 0.85f);
-                if (out[11] instanceof Float) out[11] = clamp((Float) out[11] * p.alpha, 0.82f, 1.0f);
+                if (out[9] instanceof Float) out[9] = clamp((Float) out[9] * trackTint, 0.12f, 0.82f);
+                if (out[11] instanceof Float) out[11] = clamp((Float) out[11] * p.alpha, 0.78f, 1.0f);
             } else {
-                if (out[8] instanceof Float) out[8] = clamp((Float) out[8] * p.alpha, 0.82f, 1.0f);
+                if (out[8] instanceof Float) out[8] = clamp((Float) out[8] * p.alpha, 0.78f, 1.0f);
             }
             return out;
         }
@@ -2594,30 +3465,20 @@ final class SystemGlass {
             return out;
         }
 
-        // Standard Style 0 custom material (Control Center tiles/tracks, Volume, Launcher folders/dock, widgets)
-        // v8.5 fix: ALWAYS honor the user's Glass Blur & Glass Tint (+ per-area CC/Volume multipliers)
-        // combined with Style-0 fine-tune sliders (instead of discarding p.blur & p.tint on CC/Volume!).
-        boolean useZeroSliders = (area == Area.CC || area == Area.VOLUME);
+        // Standard Style 0 custom material (Control Center tiles/tracks, Volume outer glass, Launcher folders/popups/dock, widgets)
+        // Honors user's Glass Blur & Glass Tint (+ per-area multipliers) cleanly without overriding native colors.
+        boolean useZeroSliders = (area == Area.CC);
         float blurMult = useZeroSliders ? (p.blur * p.zeroBlur) : p.blur;
         float tintMult = useZeroSliders ? (p.tint * p.zeroTint) : p.tint;
         if (out[0] instanceof Float) {
             float orig = (Float) out[0];
-            float b = computeEffectiveBlur(orig, blurMult, dark, true);
-            if (isLauncherPopup && (p.blur > 0.02f || gBlur > 0.02f) && orig > 0.005f) {
-                b = Math.max(b, 0.22f);
-            }
-            out[0] = b;
+            out[0] = computeEffectiveBlur(orig, blurMult, dark, true);
         }
         if (out[1] instanceof Float) {
             out[1] = clamp((Float) out[1] * p.sat, -100f, dark ? 65f : 80f);
         }
         if (out[3] instanceof Float) {
-            float origOp = (Float) out[3];
-            float op1 = clamp(origOp * tintMult, 0f, 1.0f);
-            if (isLauncherPopup && (p.tint > 0.02f || gTint > 0.02f) && origOp > 0.04f) {
-                op1 = Math.max(op1, dark ? 0.26f : 0.20f);
-            }
-            out[3] = op1;
+            out[3] = clamp((Float) out[3] * tintMult, 0f, 1.0f);
         }
         if (out[6] instanceof Float) {
             out[6] = clamp((Float) out[6] * tintMult, 0f, 1.0f);
@@ -2628,8 +3489,9 @@ final class SystemGlass {
         } else {
             if (out[8] instanceof Float) out[8] = clamp((Float) out[8] * p.alpha, 0f, 1.0f);
         }
-        // Protect dark custom sheets/cards (e.g. Gallery/Media/Dialogs) using user's manual Dark Floor & Glare Cut
-        if ((dark || area == Area.MEDIA) && !useZeroSliders) {
+        // Protect dark custom sheets/cards (e.g. Gallery/Media/Dialogs) using user's manual Dark Floor & Glare Cut;
+        // gently attenuate on foreground glass tiles (Launcher folders/popups, Widgets, CC, Shade) so native luminosity stays vibrant.
+        if ((dark || area == Area.MEDIA) && !useZeroSliders && area != Area.VOLUME) {
             int c1 = (out[2] instanceof Integer) ? (Integer) out[2] : -1;
             int f1 = (out[4] instanceof Integer) ? (Integer) out[4] : 0;
             int c2 = (out[5] instanceof Integer) ? (Integer) out[5] : -1;
@@ -2638,7 +3500,8 @@ final class SystemGlass {
                     || (isDarkColor(c2) && !isBrighteningFusion(f2) && (Float) raw[6] > 0.10f);
             if (dark || hasDarkLayer) {
                 if (p.glareCut > 0.01f) {
-                    float glareScale = 1.0f - 0.85f * p.glareCut;
+                    float effectiveCut = isGlassTileArea(area) ? (p.glareCut * 0.32f) : p.glareCut;
+                    float glareScale = 1.0f - 0.85f * effectiveCut;
                     if (isBrighteningFusion(f1) && out[3] instanceof Float) {
                         out[3] = clamp((Float) out[3] * glareScale, 0f, 1.0f);
                     }
@@ -2654,6 +3517,20 @@ final class SystemGlass {
                         out[6] = Math.max((Float) out[6], darkFloor);
                     }
                 }
+            }
+        }
+        // Protect light-theme sheets/dialogs (e.g. Gallery "More" sheet) so black text never sits on dark glass
+        if (!dark && !useZeroSliders && (p.tint > 0.02f || gTint > 0.02f)
+                && (area == Area.MEDIA || area == Area.DIALOGS || area == Area.SETTINGS)) {
+            int c1 = (out[2] instanceof Integer) ? (Integer) out[2] : 0;
+            int c2 = (out[5] instanceof Integer) ? (Integer) out[5] : 0;
+            float r1 = (raw[3] instanceof Float) ? (Float) raw[3] : 0f;
+            float r2 = (raw[6] instanceof Float) ? (Float) raw[6] : 0f;
+            if (isLightColor(c1) && r1 >= 0.35f && out[3] instanceof Float) {
+                out[3] = Math.max((Float) out[3], Math.min(r1, 0.62f));
+            }
+            if (isLightColor(c2) && r2 >= 0.35f && out[6] instanceof Float) {
+                out[6] = Math.max((Float) out[6], Math.min(r2, 0.62f));
             }
         }
         return out;
@@ -2717,6 +3594,8 @@ final class SystemGlass {
             fOptKawase = findField(cls, "mOptimizedKawaseBlurEnabled");
             fVibrancyType = findField(cls, "mVibrancyEffectType");
             fHasLiquidFusion = findField(cls, "mHasLiquidFusion");
+            fUseBlurLayersX = findField(cls, "mIsUseBlurLayersX");
+            fUseBlurLayersY = findField(cls, "mIsUseBlurLayersY");
             fReady = true;
             GeoFields gf = new GeoFields();
             gf.needGlass = fNeedGlass; gf.drawOnHwUnderlay = fDrawOnHwUnderlay;
@@ -2734,6 +3613,7 @@ final class SystemGlass {
             gf.disp = fDisp; gf.dispSat = fDispSat; gf.lens = fLens;
             gf.scale = fScale; gf.useNpu = fUseNpu; gf.blurLevel = fBlurLevel; gf.optKawase = fOptKawase;
             gf.vibrancyType = fVibrancyType; gf.hasLiquidFusion = fHasLiquidFusion;
+            gf.useBlurLayersX = fUseBlurLayersX; gf.useBlurLayersY = fUseBlurLayersY;
             geoFields = gf;
         }
     }
@@ -2857,42 +3737,51 @@ final class SystemGlass {
     private void scaleFrostedGeometry(Object geo, int style, Area area, Params p) {
         try {
             ensureGeoFields(geo.getClass());
-            applyHighResBlurQuality(geo);
+            View curV = currentView.get();
+            boolean gradBlur = isGradientBlurView(curV) || isGradientBlurGeometry(geo);
+            if (!gradBlur) {
+                applyHighResBlurQuality(geo);
+            }
             if (fNeedGlass != null) fNeedGlass.setBoolean(geo, false);
             boolean darkPrompt = isDarkPromptStyle(style);
             boolean darkSheet = isDarkSheetStyle(style);
             boolean dark = isDarkFrostedStyle(style);
-            View curV = currentView.get();
             float origOp1 = fOp1 != null ? fOp1.getFloat(geo) : 0f;
             float origOp2 = fOp2 != null ? fOp2.getFloat(geo) : 0f;
             float origOp3 = fOp3 != null ? fOp3.getFloat(geo) : 0f;
             if (fBlur != null) {
                 float orig = fBlur.getFloat(geo);
-                fBlur.setFloat(geo, computeEffectiveBlur(orig, p.blur, dark, false));
+                float mult = gradBlur ? computeGradientBlurMult(p) : p.blur;
+                fBlur.setFloat(geo, computeEffectiveBlur(orig, mult, dark, false));
             }
             scaleFloat(fSat, geo, p.sat, -100f, 100f);
             scaleFloat(fOp1, geo, p.tint, 0f, 1.0f);
             scaleFloat(fOp2, geo, p.tint, 0f, 1.0f);
             scaleFloat(fOp3, geo, p.tint, 0f, 1.0f);
             scaleFloat(fFinalOp, geo, p.alpha, 0.35f, 1.0f);
-            if (dark) {
-                applyDarkSurfaceShading(geo, area, p, darkPrompt, darkSheet, origOp1, origOp2, origOp3);
+            if (!gradBlur) {
+                if (dark) {
+                    applyDarkSurfaceShading(geo, area, p, darkPrompt, darkSheet, origOp1, origOp2, origOp3);
+                }
+                applyBackdropLightTuning(geo, area, dark, isFullScreenBackdrop(null, curV), p);
             }
-            applyBackdropLightTuning(geo, area, dark, isFullScreenBackdrop(null, curV), p);
         } catch (Throwable ignored) {}
     }
 
     private void scaleGlassGeometry(Object geo, int style, Area area, View view, Params p) {
         try {
             ensureGeoFields(geo.getClass());
+            boolean floatVol = isFloatingVolumeProgress(view);
+            boolean volSub = isVolumeSubControl(area, view);
+            // Leave Volume filler bar & sub-controls 100% default stock OriginOS
+            if (floatVol || volSub) return;
             applyHighResBlurQuality(geo);
             boolean dark = isDarkGlassStyle(style, view);
             boolean textHeavy = isTextHeavyArea(area);
             boolean sensitive = isSensitiveDialogOrBiometric(view, area);
             boolean glassTile = isGlassTileArea(area) && !sensitive;
             boolean ccSlider = isCcSliderProgress(view);
-            boolean floatVol = isFloatingVolumeProgress(view);
-            boolean ccSliderTrack = !ccSlider && !floatVol && isCcSliderTrack(view);
+            boolean ccSliderTrack = !ccSlider && isCcSliderTrack(view);
             boolean ccMedia = !ccSlider && !ccSliderTrack && isCcMediaCard(area, view);
             boolean launcherPopup = isLauncherPopupMenu(view);
             float origOp1 = fOp1 != null ? fOp1.getFloat(geo) : 0f;
@@ -2901,17 +3790,18 @@ final class SystemGlass {
             if (fBlur != null) {
                 float orig = fBlur.getFloat(geo);
                 float b = computeEffectiveBlur(orig, ccSlider ? clamp(p.blur * p.zeroBlur, 0f, 2.5f) : p.blur, dark, true);
-                if (launcherPopup && (p.blur > 0.02f || gBlur > 0.02f) && orig > 0.005f) {
-                    // Keep Launcher2 open-folder long-press shortcut popup liquid blur clearly visible over folder icons
-                    b = Math.max(b, 0.22f);
-                }
                 fBlur.setFloat(geo, b);
             }
-            // Control Center & Floating Volume fill bar (ProgressView / VivoVolumeSeekbarProgress) via MaterialSdkBridgeImpl:
+            // Control Center fill bar (ProgressView) via MaterialSdkBridgeImpl:
             // Directly honor user's Slider Fill Opacity (0%..100%) and Slider Fill Luminance (dark <-> white)!
-            if (ccSlider || floatVol) {
+            if (ccSlider) {
                 int fillRgb = computeSliderFillRgb(dark);
                 float fillOp = computeSliderFillOpacity();
+                if (fNeedGlass != null) fNeedGlass.setBoolean(geo, false);
+                if (fRefr != null) fRefr.setFloat(geo, 0f);
+                if (fRefrR != null) fRefrR.setFloat(geo, 0f);
+                if (fDisp != null) fDisp.setFloat(geo, 0f);
+                if (fLens != null) fLens.setFloat(geo, 0f);
                 if (fSat != null) fSat.setFloat(geo, clamp(fSat.getFloat(geo), -100f, 24f));
                 if (fCol1 != null) fCol1.setInt(geo, fillRgb);
                 if (fOp1 != null) fOp1.setFloat(geo, fillOp);
@@ -2927,22 +3817,17 @@ final class SystemGlass {
             if (fSat != null) {
                 float origSat = fSat.getFloat(geo);
                 float baseSat = glassTile ? Math.max(origSat, 24f) : origSat;
-                float maxSat = ccSliderTrack ? 36f : (dark ? 65f : 85f);
+                float maxSat = ccSliderTrack ? 36f : (dark ? 68f : 85f);
                 fSat.setFloat(geo, clamp(baseSat * p.sat, -100f, maxSat));
             }
             if (ccSliderTrack) {
-                float trackTint = clamp(0.38f + p.tint * 0.55f, 0.36f, 0.92f);
-                scaleFloat(fOp1, geo, trackTint, 0.26f, 0.85f);
-                scaleFloat(fOp2, geo, trackTint, 0f, 0.85f);
-                scaleFloat(fOp3, geo, trackTint, 0f, 0.85f);
-                scaleFloat(fFinalOp, geo, p.alpha, 0.82f, 1.0f);
+                float trackTint = clamp(0.18f + p.tint * 0.62f, 0.16f, 0.88f);
+                scaleFloat(fOp1, geo, trackTint, 0.14f, 0.82f);
+                scaleFloat(fOp2, geo, trackTint, 0f, 0.82f);
+                scaleFloat(fOp3, geo, trackTint, 0f, 0.82f);
+                scaleFloat(fFinalOp, geo, p.alpha, 0.78f, 1.0f);
             } else {
-                // Honor user's exact tint transparency (with readable glass veil on open-folder long-press popups)
                 scaleFloat(fOp1, geo, p.tint, 0f, 1.0f);
-                if (launcherPopup && (p.tint > 0.02f || gTint > 0.02f) && fOp1 != null && origOp1 > 0.04f) {
-                    float minPopupVeil = dark ? 0.26f : 0.20f;
-                    if (fOp1.getFloat(geo) < minPopupVeil) fOp1.setFloat(geo, minPopupVeil);
-                }
                 if (fOp2 != null) {
                     float op2Max = (!dark && fCol2 != null && !isLightColor(fCol2.getInt(geo))) ? 0.22f : 1.0f;
                     scaleFloat(fOp2, geo, p.tint, 0f, op2Max);
@@ -2951,11 +3836,24 @@ final class SystemGlass {
                 scaleFloat(fFinalOp, geo, p.alpha, 0.35f, 1.0f);
             }
 
-            if (dark) {
+            if (dark && area != Area.VOLUME) {
                 applyDarkSurfaceShading(geo, area, p, false, !glassTile && (area == Area.MEDIA || textHeavy || sensitive),
                         origOp1, origOp2, origOp3);
+            } else if (!dark && (p.tint > 0.02f || gTint > 0.02f)
+                    && (area == Area.MEDIA || area == Area.DIALOGS || area == Area.SETTINGS)) {
+                // Keep light-theme sheets/dialogs readable for stock dark text over dark photos
+                if (fCol1 != null && fOp1 != null && isLightColor(fCol1.getInt(geo)) && origOp1 >= 0.35f) {
+                    float floor = Math.min(origOp1, 0.62f);
+                    if (fOp1.getFloat(geo) < floor) fOp1.setFloat(geo, floor);
+                }
+                if (fCol2 != null && fOp2 != null && isLightColor(fCol2.getInt(geo)) && origOp2 >= 0.35f) {
+                    float floor = Math.min(origOp2, 0.62f);
+                    if (fOp2.getFloat(geo) < floor) fOp2.setFloat(geo, floor);
+                }
             }
-            applyBackdropLightTuning(geo, area, dark, false, p);
+            if (!launcherPopup && area != Area.VOLUME) {
+                applyBackdropLightTuning(geo, area, dark, false, p);
+            }
 
             // Honor "Media Player Liquid Glass" toggle when OriginOS applies native glass style to CC Media card
             if (ccMedia && !qsMusicGlass) {
@@ -2966,16 +3864,16 @@ final class SystemGlass {
                 return;
             }
 
-            // Keep perimeter refraction crisp & clean (gentle range on BiometricPrompt/Dialogs/Volume so text & sliders never smear)
+            // Clean native scaling for refraction & rim light (zero hardcoded artificial floors)
             boolean isVol = (area == Area.VOLUME);
-            float maxRefr = isVol ? 40f : (sensitive ? 46f : ((textHeavy && !dark) ? 120f : MAX_REFR_INTENSITY));
-            float maxRefrR = isVol ? 12f : (sensitive ? 14f : ((textHeavy && !dark) ? 30f : MAX_REFR_RANGE));
+            float maxRefr = sensitive ? 46f : ((textHeavy && !dark) ? 120f : MAX_REFR_INTENSITY);
+            float maxRefrR = sensitive ? 14f : ((textHeavy && !dark) ? 30f : MAX_REFR_RANGE);
             scaleFloat(fRefr, geo, p.refr, 0f, maxRefr);
             scaleFloat(fRefrR, geo, p.refrR, 0f, maxRefrR);
 
             // Crisp directional specular bevel highlight
-            float maxLight = !dark ? (textHeavy || sensitive || isVol ? 0.50f : 0.72f) : 0.88f;
-            float maxLightW = !dark ? (textHeavy || sensitive || isVol ? 2.6f : 3.4f) : 4.0f;
+            float maxLight = !dark ? (textHeavy || sensitive ? 0.50f : 0.72f) : 0.88f;
+            float maxLightW = !dark ? (textHeavy || sensitive ? 2.6f : 3.4f) : 4.0f;
             scaleFloat(fL1, geo, p.light, 0f, maxLight);
             scaleFloat(fL2, geo, p.light, 0f, maxLight);
             scaleFloat(fL1W, geo, p.lightW, 0f, maxLightW);
@@ -3018,28 +3916,19 @@ final class SystemGlass {
             boolean launcherPopup = isLauncherPopupMenu(view);
             boolean glassTile = isGlassTileArea(area) && !sensitive && !darkPrompt && !darkSheet;
             fNeedGlass.setBoolean(geo, true);
+            boolean isVol = (area == Area.VOLUME);
             if (fBlur != null) {
                 float origBlur = fBlur.getFloat(geo);
-                float b = computeEffectiveBlur(origBlur, p.blur, dark, true);
-                if (launcherPopup && (p.blur > 0.02f || gBlur > 0.02f) && origBlur > 0.005f) {
-                    b = Math.max(b, 0.22f);
-                }
-                fBlur.setFloat(geo, b);
+                fBlur.setFloat(geo, computeEffectiveBlur(origBlur, p.blur, dark, true));
             }
             if (fSat != null) {
                 float origSat = fSat.getFloat(geo);
                 float baseSat = origSat < 20f ? (glassTile ? 32f : 26f) : origSat;
                 fSat.setFloat(geo, clamp(baseSat * p.sat, -100f, dark ? 65f : 85f));
             }
-            // Honor user's exact tint transparency, with gentle readability veil on light dialogs/Volume panel/folder popups
-            boolean isVol = (area == Area.VOLUME);
             scaleFloat(fOp1, geo, p.tint, 0f, 1.0f);
-            if (!dark && (sensitive || isVol) && p.tint > 0.02f && fOp1 != null && origOp1 >= 0.40f) {
-                float minVeil = isVol ? 0.26f : 0.22f;
-                if (fOp1.getFloat(geo) < minVeil) fOp1.setFloat(geo, minVeil);
-            } else if (launcherPopup && (p.tint > 0.02f || gTint > 0.02f) && fOp1 != null && origOp1 > 0.04f) {
-                float minPopupVeil = dark ? 0.26f : 0.20f;
-                if (fOp1.getFloat(geo) < minPopupVeil) fOp1.setFloat(geo, minPopupVeil);
+            if (!dark && sensitive && p.tint > 0.02f && fOp1 != null && origOp1 >= 0.40f) {
+                if (fOp1.getFloat(geo) < 0.22f) fOp1.setFloat(geo, 0.22f);
             }
             if (fOp2 != null) {
                 float op2Max = (!dark && fCol2 != null && !isLightColor(fCol2.getInt(geo))) ? 0.22f : 1.0f;
@@ -3048,25 +3937,27 @@ final class SystemGlass {
             scaleFloat(fOp3, geo, p.tint, 0f, 1.0f);
             scaleFloat(fFinalOp, geo, p.alpha, 0.35f, 1.0f);
 
-            if (dark) {
+            if (dark && !isVol) {
                 applyDarkSurfaceShading(geo, area, p, darkPrompt, darkSheet || sensitive, origOp1, origOp2, origOp3);
             }
-            applyBackdropLightTuning(geo, area, dark, false, p);
+            if (!launcherPopup && !isVol) {
+                applyBackdropLightTuning(geo, area, dark, false, p);
+            }
 
-            // Clean perimeter-only liquid glass refraction (gentle range on dialogs & Volume panel so text/sliders stay crisp)
-            float baseRefr = isVol ? 32f : (sensitive ? 38f : (darkPrompt ? 86f : (!dark ? 68f : 92f)));
-            float maxRefr = isVol ? 40f : (sensitive ? 46f : (darkPrompt ? 120f : (!dark ? 105f : 130f)));
-            float baseRange = isVol ? 10f : (sensitive ? 12f : (darkPrompt ? 24f : (!dark ? 18f : 26f)));
-            float maxRange = isVol ? 12f : (sensitive ? 14f : (darkPrompt ? 34f : (!dark ? 28f : 36f)));
+            // Clean perimeter-only glass refraction
+            float baseRefr = sensitive ? 38f : (darkPrompt ? 86f : (!dark ? 68f : 92f));
+            float maxRefr = sensitive ? 46f : (darkPrompt ? 120f : (!dark ? 105f : 130f));
+            float baseRange = sensitive ? 12f : (darkPrompt ? 24f : (!dark ? 18f : 26f));
+            float maxRange = sensitive ? 14f : (darkPrompt ? 34f : (!dark ? 28f : 36f));
             if (fRefr != null) fRefr.setFloat(geo, clamp(baseRefr * p.refr, 0f, maxRefr));
             if (fRefrR != null) fRefrR.setFloat(geo, clamp(baseRange * p.refrR, 0f, maxRange));
 
             // Crisp specular rim highlight
             if (fLightColor != null) fLightColor.setInt(geo, -1);
-            float baseLight = (sensitive || isVol) ? (dark ? 0.34f : 0.24f) : (dark ? 0.48f : 0.32f);
-            float maxLight = (sensitive || isVol) ? (dark ? 0.54f : 0.40f) : (dark ? 0.80f : 0.56f);
-            float baseLightW = (sensitive || isVol) ? 1.8f : (dark ? 2.4f : 2.0f);
-            float maxLightW = (sensitive || isVol) ? 2.6f : (dark ? 3.8f : 3.2f);
+            float baseLight = sensitive ? (dark ? 0.34f : 0.24f) : (dark ? 0.48f : 0.32f);
+            float maxLight = sensitive ? (dark ? 0.54f : 0.40f) : (dark ? 0.80f : 0.56f);
+            float baseLightW = sensitive ? 1.8f : (dark ? 2.4f : 2.0f);
+            float maxLightW = sensitive ? 2.6f : (dark ? 3.8f : 3.2f);
             if (fL1 != null) fL1.setFloat(geo, clamp(baseLight * p.light, 0f, maxLight));
             if (fL1Rot != null && gLightAngle > 0.5f) fL1Rot.setFloat(geo, gLightAngle);
             if (fL1LenL != null) fL1LenL.setFloat(geo, -1f);
@@ -3323,14 +4214,28 @@ final class SystemGlass {
             for (View v : liquidGlassViews.keySet()) if (v != null) seen.put(v, Boolean.TRUE);
         }
         for (View v : seen.keySet()) {
-            if (v != null && v.isAttachedToWindow()) {
+            if (v == null) continue;
+            if (v.isAttachedToWindow()) {
                 replaySingleView(v);
+            } else {
+                // Re-arm attach listener so pooled/detached views (Volume dialog, CC, sheets)
+                // immediately pick up updated slider opacity/luminance on next open!
+                watchAttach(v);
             }
         }
-        List<View> volViews;
-        synchronized (volProgressViews) { volViews = new ArrayList<>(volProgressViews.keySet()); }
-        for (View vv : volViews) {
-            if (vv != null) tuneVolumeProgressPaint(vv);
+        if (mVolResetAllView != null && inVolResetReplay.get() == 0) {
+            List<Object> dlgs;
+            synchronized (volDialogImpls) { dlgs = new ArrayList<>(volDialogImpls.keySet()); }
+            inVolResetReplay.set(1);
+            try {
+                for (Object dlg : dlgs) {
+                    if (dlg != null) {
+                        try { mVolResetAllView.invoke(dlg); } catch (Throwable ignored) {}
+                    }
+                }
+            } finally {
+                inVolResetReplay.set(0);
+            }
         }
         List<Map.Entry<Object, BgBlurState>> bgs;
         synchronized (bgBlurInstances) {
@@ -3406,8 +4311,8 @@ final class SystemGlass {
         gZeroTint = Conf.getFloat("persist.land.sysglass_zero_tint", 1.0f, 0f, 2.0f);
         gZeroBlur = Conf.getFloat("persist.land.sysglass_zero_blur", 1.0f, 0f, 3.0f);
         gBgBlur = Conf.getFloat("persist.land.sysglass_bg_blur", 1.0f, 0f, 2.0f);
-        gSliderFillOpacity = Conf.getFloat("persist.land.sysglass_slider_opacity", 0.88f, 0.0f, 1.0f);
-        gSliderFillLum = Conf.getFloat("persist.land.sysglass_slider_lum", 0.95f, 0.0f, 1.0f);
+        gSliderFillOpacity = Conf.getFloat("persist.land.sysglass_slider_opacity", 0.92f, 0.0f, 1.0f);
+        gSliderFillLum = Conf.getFloat("persist.land.sysglass_slider_lum", 0.98f, 0.0f, 1.0f);
         sliderDarkInNight = Conf.getBool("persist.land.sysglass_slider_dark_mode", false);
         gBgDim = Conf.getFloat("persist.land.sysglass_bg_dim", 0.0f, -0.80f, 0.60f);
         gExposure = Conf.getFloat("persist.land.sysglass_exposure", 0.0f, -0.55f, 0.80f);
@@ -3473,6 +4378,33 @@ final class SystemGlass {
                 m.setAccessible(true);
                 return m;
             }
+        }
+        return null;
+    }
+
+    private static Method findLauncherMethod(Class<?> cls, String name, Class<?>... params) {
+        return findAppHierarchyMethod(cls, name, params);
+    }
+
+    private static Method findVolumeMethod(Class<?> cls, String name, Class<?>... params) {
+        return findAppHierarchyMethod(cls, name, params);
+    }
+
+    private static Method findAppHierarchyMethod(Class<?> cls, String name, Class<?>... params) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            String cn = c.getName();
+            if (cn.startsWith("android.view.") || cn.startsWith("android.widget.") || cn.startsWith("java.")) {
+                break;
+            }
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                int mod = m.getModifiers();
+                if (m.isSynthetic() || m.isBridge() || Modifier.isAbstract(mod) || Modifier.isNative(mod)) {
+                    continue;
+                }
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {}
         }
         return null;
     }

@@ -49,7 +49,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.input.pointer.pointerInput
@@ -65,8 +65,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberBackdrop
-import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -374,28 +372,6 @@ fun LiquidGlassSwitch(
         }
     }
 
-    val trackBackdrop = rememberLayerBackdrop()
-    val outerBgBackdrop = rememberCanvasBackdrop {
-        drawRect(surfaceColor)
-        val f = damped.value.coerceIn(0f, 1f)
-        drawRect(
-            Color(
-                red = lerp(trackOff.red, accentColor.red, f),
-                green = lerp(trackOff.green, accentColor.green, f),
-                blue = lerp(trackOff.blue, accentColor.blue, f),
-                alpha = 1f
-            )
-        )
-    }
-
-    val scaledTrackBackdrop = rememberBackdrop(trackBackdrop) { drawBd ->
-        val p = damped.pressProgress
-        scale(lerp(0.75f, 0.90f, p), lerp(0.4f, 0.85f, p)) {
-            drawBd()
-        }
-    }
-    val combinedThumbBackdrop = rememberCombinedBackdrop(outerBgBackdrop, scaledTrackBackdrop)
-
     Box(
         modifier = modifier
             .size(trackW, trackH),
@@ -404,7 +380,6 @@ fun LiquidGlassSwitch(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .layerBackdrop(trackBackdrop)
                 .clip(CircleShape)
                 .drawBehind {
                     val f = damped.value.coerceIn(0f, 1f)
@@ -425,6 +400,7 @@ fun LiquidGlassSwitch(
                 }
         )
 
+        // Zero-offscreen-RenderNode 120Hz Liquid Glass Switch Thumb
         Box(
             modifier = Modifier
                 .padding(start = 3.dp)
@@ -437,34 +413,47 @@ fun LiquidGlassSwitch(
                     val vel = (damped.velocity / 50f).coerceIn(-0.2f, 0.2f)
                     scaleX = damped.scaleX / (1f - vel * 0.75f)
                     scaleY = damped.scaleY * (1f - vel * 0.25f)
+                    shadowElevation = 3.dp.toPx() * (1f + 0.4f * damped.pressProgress)
+                    shape = CircleShape
+                    clip = false
                 }
                 .then(damped.modifier)
-                .drawBackdrop(
-                    backdrop = combinedThumbBackdrop,
-                    shape = { CircleShape },
-                    effects = {
-                        val p = damped.pressProgress
-                        blur(6.dp.toPx() * (1f - p))
-                        val minDim = size.minDimension
-                        if (minDim > 8f) {
-                            val maxR = minDim * 0.45f
-                            lens(
-                                refractionHeight = lerp(4.dp.toPx(), 9.dp.toPx(), p).coerceAtMost(maxR),
-                                refractionAmount = lerp(5.dp.toPx(), 11.dp.toPx(), p).coerceAtMost(maxR),
-                                chromaticAberration = p > 0.05f
-                            )
-                        }
-                    },
-                    highlight = { Highlight.Ambient },
-                    shadow = { Shadow(radius = 4.dp, color = Color.Black.copy(alpha = 0.16f)) },
-                    innerShadow = {
-                        val p = damped.pressProgress
-                        InnerShadow(radius = (4f * p).dp, alpha = p * 0.65f)
-                    },
-                    onDrawSurface = {
-                        drawRect(Color.White.copy(alpha = lerp(0.95f, 0.45f, damped.pressProgress)))
+                .drawBehind {
+                    val p = damped.pressProgress.coerceIn(0f, 1f)
+                    val cr = CornerRadius(size.height / 2f, size.height / 2f)
+                    val f = damped.value.coerceIn(0f, 1f)
+                    val tintBeneath = Color(
+                        red = lerp(trackOff.red, accentColor.red, f),
+                        green = lerp(trackOff.green, accentColor.green, f),
+                        blue = lerp(trackOff.blue, accentColor.blue, f),
+                        alpha = 1f
+                    )
+                    // Translucent water-glass body when pressed, crisp pearl-white when resting
+                    if (p > 0.01f) {
+                        drawRoundRect(
+                            color = tintBeneath.copy(alpha = 0.24f * p),
+                            cornerRadius = cr
+                        )
                     }
-                )
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = lerp(0.97f, 0.48f, p)),
+                        cornerRadius = cr
+                    )
+                    // Specular directional rim bevel
+                    val strokePx = lerp(1.0.dp.toPx(), 1.5.dp.toPx(), p)
+                    drawRoundRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = lerp(0.95f, 1.0f, p)),
+                                Color.White.copy(alpha = lerp(0.30f, 0.65f, p))
+                            ),
+                            start = Offset.Zero,
+                            end = Offset(size.width, size.height)
+                        ),
+                        cornerRadius = cr,
+                        style = Stroke(width = strokePx)
+                    )
+                }
         )
     }
 }
@@ -494,11 +483,6 @@ fun LiquidGlassSlider(
     val trackBg = if (isDark) Color(0xFF2C2C30) else Color(0xFFE0E0E6)
     val thumbW = 34.dp
     val thumbH = 22.dp
-
-    val thumbBackdrop = rememberCanvasBackdrop {
-        drawRect(surfaceColor)
-        drawRect(accentColor.copy(alpha = 0.38f))
-    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -587,7 +571,7 @@ fun LiquidGlassSlider(
                     }
             )
 
-            // Kyant Refractive Liquid Glass Thumb (deferred offset = zero recomposition!)
+            // Zero-offscreen-RenderNode 120Hz Liquid Glass Slider Thumb
             Box(
                 modifier = Modifier
                     .offset {
@@ -599,34 +583,39 @@ fun LiquidGlassSlider(
                         val vel = (damped.velocity / 12f).coerceIn(-0.22f, 0.22f)
                         scaleX = damped.scaleX / (1f - vel * 0.72f)
                         scaleY = damped.scaleY * (1f - vel * 0.24f)
+                        shadowElevation = 3.5.dp.toPx() * (1f + 0.45f * damped.pressProgress)
+                        shape = CircleShape
+                        clip = false
                     }
                     .then(damped.modifier)
-                    .drawBackdrop(
-                        backdrop = thumbBackdrop,
-                        shape = { CircleShape },
-                        effects = {
-                            val p = damped.pressProgress
-                            blur(6.dp.toPx() * (1f - p))
-                            val minDim = size.minDimension
-                            if (minDim > 8f) {
-                                val maxR = minDim * 0.45f
-                                lens(
-                                    refractionHeight = lerp(5.dp.toPx(), 10.dp.toPx(), p).coerceAtMost(maxR),
-                                    refractionAmount = lerp(7.dp.toPx(), 14.dp.toPx(), p).coerceAtMost(maxR),
-                                    chromaticAberration = p > 0.05f
-                                )
-                            }
-                        },
-                        highlight = { Highlight.Ambient },
-                        shadow = { Shadow(radius = 5.dp, color = Color.Black.copy(alpha = 0.22f)) },
-                        innerShadow = {
-                            val p = damped.pressProgress
-                            InnerShadow(radius = (4f * p).dp, alpha = p * 0.55f)
-                        },
-                        onDrawSurface = {
-                            drawRect(Color.White.copy(alpha = lerp(0.95f, 0.35f, damped.pressProgress)))
+                    .drawBehind {
+                        val p = damped.pressProgress.coerceIn(0f, 1f)
+                        val cr = CornerRadius(size.height / 2f, size.height / 2f)
+                        if (p > 0.01f) {
+                            drawRoundRect(
+                                color = accentColor.copy(alpha = 0.22f * p),
+                                cornerRadius = cr
+                            )
                         }
-                    )
+                        drawRoundRect(
+                            color = Color.White.copy(alpha = lerp(0.97f, 0.44f, p)),
+                            cornerRadius = cr
+                        )
+                        val strokePx = lerp(1.0.dp.toPx(), 1.6.dp.toPx(), p)
+                        drawRoundRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 1.0f),
+                                    accentColor.copy(alpha = lerp(0.15f, 0.55f, p)),
+                                    Color.White.copy(alpha = lerp(0.35f, 0.78f, p))
+                                ),
+                                start = Offset.Zero,
+                                end = Offset(size.width, size.height)
+                            ),
+                            cornerRadius = cr,
+                            style = Stroke(width = strokePx)
+                        )
+                    }
             )
         }
     }
@@ -765,13 +754,16 @@ fun LiquidGlassPreviewCard(
             )
         }
 
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(176.dp)
                 .clip(RoundedCornerShape(18.dp)),
             contentAlignment = Alignment.Center
         ) {
+            val density = LocalDensity.current
+            val maxDx = with(density) { ((maxWidth - 176.dp).coerceAtLeast(16.dp) * 0.5f).toPx() }
+            val maxDy = with(density) { ((maxHeight - 96.dp).coerceAtLeast(16.dp) * 0.5f).toPx() }
             // Vivid mesh pattern + text behind the interactive refractive lens
             Box(
                 modifier = Modifier
@@ -850,12 +842,12 @@ fun LiquidGlassPreviewCard(
                 modifier = Modifier
                     .offset { IntOffset(lensOffset.x.roundToInt(), lensOffset.y.roundToInt()) }
                     .size(width = 176.dp, height = 96.dp)
-                    .pointerInput(Unit) {
+                    .pointerInput(maxDx, maxDy) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
                             lensOffset = Offset(
-                                (lensOffset.x + dragAmount.x).coerceIn(-140f, 140f),
-                                (lensOffset.y + dragAmount.y).coerceIn(-70f, 70f)
+                                (lensOffset.x + dragAmount.x).coerceIn(-maxDx, maxDx),
+                                (lensOffset.y + dragAmount.y).coerceIn(-maxDy, maxDy)
                             )
                         }
                     }

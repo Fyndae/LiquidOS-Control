@@ -1,18 +1,28 @@
 package io.liquidos.control;
 
+import android.content.ContentResolver;
+import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.util.Log;
 
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -216,6 +226,7 @@ final class ConfigBridge {
                             if (rp != null) {
                                 flushPendingWrites(rp);
                                 migrateSysPropsToRemoteIfEmpty(rp);
+                                applyV10CleanMigrationOnce(rp);
                             }
                         } catch (Throwable t) {
                             Log.w(TAG, "getRemotePreferences failed: " + t);
@@ -240,6 +251,83 @@ final class ConfigBridge {
 
     static void clearListener() {
         onStateChanged = null;
+    }
+
+    private static void applyV10CleanMigrationOnce(SharedPreferences rp) {
+        try {
+            if ("1".equals(rp.getString("liquidos_v10_clean_cal", null))) return;
+            SharedPreferences.Editor ed = rp.edit();
+            // Repair v9.8 forced 2.00x refraction / heavy tint overrides on CC & Shade if present
+            if ("1".equals(rp.getString("cc_vol_ios_fix_v2", null))) {
+                resetIfExact(rp, ed, "sysglass_blur_cc", "1.45", "1.00");
+                resetIfExact(rp, ed, "sysglass_tint_cc", "1.25", "1.00");
+                resetIfExact(rp, ed, "sysglass_refr_cc", "2.00", "1.00");
+                resetIfExact(rp, ed, "sysglass_light_cc", "2.00", "1.00");
+                resetIfExact(rp, ed, "sysglass_blur_shade", "1.35", "1.00");
+                resetIfExact(rp, ed, "sysglass_tint_shade", "1.30", "1.00");
+                resetIfExact(rp, ed, "sysglass_refr_shade", "2.00", "1.00");
+                resetIfExact(rp, ed, "sysglass_light_shade", "2.00", "1.00");
+            }
+            // Normalize sentinel -1 Dynamic Island refraction values so UI sliders show actual px defaults
+            resetIfExact(rp, ed, "island_glass_refr", "-1", "120");
+            resetIfExact(rp, ed, "island_glass_refr_r", "-1", "32");
+            // Ensure crisp white volume & CC slider fill (eliminates flat grey volume bars)
+            if (rp.getString("sysglass_slider_lum", null) == null) ed.putString("sysglass_slider_lum", "0.98");
+            if (rp.getString("sysglass_slider_opacity", null) == null) ed.putString("sysglass_slider_opacity", "0.92");
+            ed.putString("sysglass_slider_dark_mode", "0");
+            ed.putString("liquidos_v10_clean_cal", "1");
+            ed.apply();
+            Log.i(TAG, "Applied LiquidOS v10.0 clean glass & slider calibration");
+        } catch (Throwable t) {
+            Log.w(TAG, "applyV10CleanMigrationOnce failed: " + t);
+        }
+    }
+
+    private static void resetIfExact(SharedPreferences rp, SharedPreferences.Editor ed, String k, String bad, String clean) {
+        if (bad.equals(rp.getString(k, null))) {
+            ed.putString(k, clean);
+        }
+    }
+
+    static void runAsync(Runnable bgTask) {
+        IO.execute(bgTask);
+    }
+
+    static void postMain(Runnable uiTask) {
+        MAIN.post(uiTask);
+    }
+
+    static void readAllSnapshotAsync(Consumer<Map<String, String>> cb) {
+        IO.execute(() -> {
+            Map<String, String> defs = buildResetDefaults();
+            LinkedHashMap<String, String> snap = new LinkedHashMap<>(ALL_KEYS.length);
+            SharedPreferences rp = remotePrefs;
+            Map<String, ?> remoteMap = null;
+            if (rp != null) {
+                try {
+                    remoteMap = rp.getAll();
+                } catch (Throwable ignored) {}
+            }
+            for (String k : ALL_KEYS) {
+                String def = defs.getOrDefault(k, "");
+                String val = null;
+                if (remoteMap != null) {
+                    Object rv = remoteMap.get(rk(k));
+                    if (rv instanceof String && !((String) rv).isEmpty()) {
+                        val = (String) rv;
+                    }
+                }
+                if (val == null || val.isEmpty()) {
+                    String pend = PENDING_WRITES.get(rk(k));
+                    if (pend != null && !pend.isEmpty()) val = pend;
+                }
+                if (val == null || val.isEmpty()) {
+                    val = readSysProp(k, def);
+                }
+                snap.put(k, (val != null && !val.isEmpty()) ? val : def);
+            }
+            if (cb != null) MAIN.post(() -> cb.accept(snap));
+        });
     }
 
     private static void flushPendingWrites(SharedPreferences rp) {
@@ -511,18 +599,60 @@ final class ConfigBridge {
 
     static void readHookDiagnosticsAsync(Consumer<String> cb) {
         IO.execute(() -> {
-            String out = execSuOutput("logcat -d -t 800 -s LiquidOS:* | tail -n 48", 4000L);
-            String res;
+            StringBuilder report = new StringBuilder(1024);
+            report.append("=== LiquidOS Control v10.0 Engine Status ===\n");
+            report.append("LSPosed Bridge : ").append(getFrameworkInfo()).append('\n');
+            report.append("Root Access    : ").append(getRootLabel()).append('\n');
+            report.append("System Glass   : ").append(getBool("persist.land.sysglass", true) ? "ON" : "OFF")
+                    .append(" (mode=").append(get("persist.land.sysglass_mode", "default"))
+                    .append(", hqBlur=").append(getBool("persist.land.sysglass_hq_blur", true) ? "ON" : "OFF").append(")\n");
+            report.append("Dynamic Island : ").append(getBool("persist.land.island_glass_enable", true) ? "ON" : "OFF")
+                    .append(" (style=").append(get("persist.land.island_glass", "strong")).append(")\n");
+            report.append("Status / QS    : sb=").append(getBool("persist.land.sb_enable", true) ? "ON" : "OFF")
+                    .append(", qs=").append(getBool("persist.land.qs_enable", true) ? "ON" : "OFF")
+                    .append(", bigClock=").append(getBool("persist.land.nc_bigclock", true) ? "ON" : "OFF").append("\n\n");
+
+            String out = rootAvailable
+                    ? execSuOutput("logcat -d -t 1000 -s LiquidOS:* | tail -n 52", 4000L)
+                    : null;
             if (out == null || out.trim().isEmpty()) {
-                res = "No LiquidOS hook logs in recent logcat buffer.\n\nMake sure:\n"
-                        + "1. LiquidOS Control is enabled in LSPosed\n"
-                        + "2. Scope includes SystemUI, SystemUIPlugin, Launcher, Control Center, Settings, etc.\n"
-                        + "3. Tap Quick Restart Processes to reload hooked apps";
-            } else {
-                res = out.trim();
+                out = execLocalLogcat();
             }
+            if (out == null || out.trim().isEmpty()) {
+                report.append("--- Logcat Buffer ---\n");
+                if (!rootAvailable) {
+                    report.append("Cross-process logcat requires Root (LSPosed hooks still work 100% without Root via RemotePreferences).\n");
+                } else {
+                    report.append("No recent LiquidOS entries in current logcat ring buffer (tap Quick Restart to emit fresh hook init logs).\n");
+                }
+            } else {
+                report.append("--- Recent Hook Logs ---\n").append(out.trim());
+            }
+            String res = report.toString();
             if (cb != null) MAIN.post(() -> cb.accept(res));
         });
+    }
+
+    private static String execLocalLogcat() {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-t", "200", "-s", "LiquidOS:*"});
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (!line.startsWith("---------")) sb.append(line).append('\n');
+                }
+            }
+            p.waitFor(1500L, TimeUnit.MILLISECONDS);
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     static void readAnimScaleAsync(Consumer<Float> cb) {
@@ -563,9 +693,9 @@ final class ConfigBridge {
         m.put("persist.land.island_glass_invert_lo", "0.50");
         m.put("persist.land.island_glass_ct", "2");
         m.put("persist.land.island_glass_fps", "0");
-        m.put("persist.land.island_glass_blur", "0.000");
-        m.put("persist.land.island_glass_refr", "-1");
-        m.put("persist.land.island_glass_refr_r", "-1");
+        m.put("persist.land.island_glass_blur", "0.004");
+        m.put("persist.land.island_glass_refr", "120");
+        m.put("persist.land.island_glass_refr_r", "32");
         m.put("persist.land.island_glass_light", "0.20");
         m.put("persist.land.island_glass_light_sat", "0.80");
         m.put("persist.land.island_glass_light_w", "2");
@@ -606,8 +736,8 @@ final class ConfigBridge {
         m.put("persist.land.sysglass_glare_cut", "0.70");
         m.put("persist.land.sysglass_bg_zoom_disable", "0");
         m.put("persist.land.sysglass_bg_zoom_amount", "0.08");
-        m.put("persist.land.sysglass_slider_opacity", "0.88");
-        m.put("persist.land.sysglass_slider_lum", "0.95");
+        m.put("persist.land.sysglass_slider_opacity", "0.92");
+        m.put("persist.land.sysglass_slider_lum", "0.98");
         m.put("persist.land.sysglass_slider_dark_mode", "0");
         // Per-Area Controls (17 areas with Blur, Tint, Refraction, Rim Light, Frosted->Glass & Background Light/Exposure/DarkFloor)
         for (String a : AREA_IDS) {
@@ -696,26 +826,79 @@ final class ConfigBridge {
         return 0;
     }
 
+    private static final String DOWNLOAD_BACKUP_NAME = "LiquidOS_Backup.json";
+
     static File backupFile(Context ctx) {
         File dir = ctx.getExternalFilesDir(null);
         if (dir == null) dir = ctx.getFilesDir();
         return new File(dir, "liquidos_backup.json");
     }
 
-    static boolean saveBackup(Context ctx) {
+    static String saveBackupWithPath(Context ctx) {
         try {
-            String json = exportToJson();
+            byte[] bytes = exportToJson().getBytes(StandardCharsets.UTF_8);
             try (FileOutputStream fos = new FileOutputStream(backupFile(ctx))) {
-                fos.write(json.getBytes(StandardCharsets.UTF_8));
+                fos.write(bytes);
             }
-            return true;
+            // Also write to public Downloads via MediaStore (zero storage permission needed on Android 10+)
+            try {
+                ContentResolver cr = ctx.getContentResolver();
+                Uri col = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                try (Cursor c = cr.query(col, new String[]{MediaStore.Downloads._ID},
+                        MediaStore.Downloads.DISPLAY_NAME + "=?", new String[]{DOWNLOAD_BACKUP_NAME}, null)) {
+                    while (c != null && c.moveToNext()) {
+                        long id = c.getLong(0);
+                        cr.delete(ContentUris.withAppendedId(col, id), null, null);
+                    }
+                }
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, DOWNLOAD_BACKUP_NAME);
+                cv.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri item = cr.insert(col, cv);
+                if (item != null) {
+                    try (OutputStream os = cr.openOutputStream(item, "wt")) {
+                        if (os != null) {
+                            os.write(bytes);
+                            return "Download/" + DOWNLOAD_BACKUP_NAME;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            return backupFile(ctx).getName();
         } catch (Throwable t) {
             Log.w(TAG, "saveBackup failed: " + t);
-            return false;
+            return null;
         }
     }
 
+    static boolean saveBackup(Context ctx) {
+        return saveBackupWithPath(ctx) != null;
+    }
+
     static int loadBackup(Context ctx) {
+        // Prefer latest user backup from Downloads if available, else internal app backup
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            Uri col = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+            try (Cursor c = cr.query(col, new String[]{MediaStore.Downloads._ID},
+                    MediaStore.Downloads.DISPLAY_NAME + "=?", new String[]{DOWNLOAD_BACKUP_NAME},
+                    MediaStore.Downloads.DATE_MODIFIED + " DESC")) {
+                if (c != null && c.moveToFirst()) {
+                    Uri uri = ContentUris.withAppendedId(col, c.getLong(0));
+                    try (InputStream is = cr.openInputStream(uri)) {
+                        if (is != null) {
+                            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                            byte[] tmp = new byte[4096];
+                            int r;
+                            while ((r = is.read(tmp)) >= 0) bos.write(tmp, 0, r);
+                            int count = importFromJson(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                            if (count > 0) return count;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
         try {
             File f = backupFile(ctx);
             if (!f.isFile()) return -1;
@@ -743,6 +926,10 @@ final class ConfigBridge {
         } catch (Throwable ignored) {
             return def;
         }
+    }
+
+    static boolean runSuCheck(String cmd, long timeoutMs) {
+        return execSu(cmd, timeoutMs);
     }
 
     private static boolean execSu(String cmd, long timeoutMs) {

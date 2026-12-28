@@ -149,7 +149,7 @@ fun StatusQsPage(
                             key = "persist.land.sb_enable",
                             defaultValue = true,
                             title = "Enable Status Bar Tweaks",
-                            summary = "Live-customize clock, battery, speed, carrier & icons in SystemUI",
+                            summary = "Live-customize clock, battery, speed & carrier in SystemUI",
                             showDivider = false
                         )
                     }
@@ -476,7 +476,7 @@ fun StatusQsPage(
                         LiquidSliderRow(
                             state = state,
                             key = "persist.land.sysglass_slider_opacity",
-                            defaultValue = 0.88f,
+                            defaultValue = 0.92f,
                             valueRange = 0.00f..1.00f,
                             title = "Slider Fill Opacity",
                             summary = "Transparency of Control Center & Floating Volume fill bars (0% = clear, 100% = solid)",
@@ -486,7 +486,7 @@ fun StatusQsPage(
                         LiquidSliderRow(
                             state = state,
                             key = "persist.land.sysglass_slider_lum",
-                            defaultValue = 0.95f,
+                            defaultValue = 0.98f,
                             valueRange = 0.00f..1.00f,
                             title = "Slider Fill Luminance",
                             summary = "Fill bar brightness from dark (0%) to crisp white (100%)",

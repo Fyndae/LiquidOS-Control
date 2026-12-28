@@ -7,6 +7,7 @@ import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.TextView;
 
 import java.lang.reflect.Field;
@@ -67,6 +68,7 @@ final class StatusBarTweaks {
     private Field fBattIconView, fBattPercentView, fBmLevel, fBmPluggedIn, fBmPowerSave;
     private Method mBattUpdateShowPercent;
     private Field fHorLevelPaint, fHorLevel, fHorCharging, fHorPowerSave;
+    private Field fHorInCharge, fHorPluggedIn, fHorDarkIntensity, fHorIconTint;
     private Method mCarrierUpdateName;
     private Method mSetIconVisibility;
     private Method mHolderSetVisible;
@@ -77,6 +79,7 @@ final class StatusBarTweaks {
     private final Map<TextView, Typeface> clockBoldFaces = new WeakHashMap<>();
     private final Map<View, Boolean> batteryViews = new WeakHashMap<>();
     private final Map<View, Boolean> horBatteryViews = new WeakHashMap<>();
+    private final Map<View, Integer> horBaseColors = new WeakHashMap<>();
     private final Map<View, String> netSpeedViews = new WeakHashMap<>();
     private final Map<TextView, Boolean> carrierViews = new WeakHashMap<>();
     private final Map<Object, Boolean> iconControllers = new WeakHashMap<>();
@@ -123,19 +126,26 @@ final class StatusBarTweaks {
         hookCarrier(cl);
         hookIconCleaner(cl);
 
-        String msg = "StatusBarTweaks v9.0 installed (on=" + sbEnabled + ")";
+        String msg = "StatusBarTweaks v10.0 installed (on=" + sbEnabled + ")";
         Log.i(TAG, msg);
         try { module.log(Log.INFO, TAG, msg); } catch (Throwable ignored) {}
     }
 
     private void hookClock(ClassLoader cl) {
         try {
-            final Class<?> clkCls = cl.loadClass("com.android.systemui.statusbar.policy.Clock");
+            Class<?> resolvedClk = null;
+            try {
+                resolvedClk = cl.loadClass("com.vivo.systemui.statusbar.policy.VivoClock");
+            } catch (ClassNotFoundException ignored) {}
+            if (resolvedClk == null) {
+                resolvedClk = cl.loadClass("com.android.systemui.statusbar.policy.Clock");
+            }
+            final Class<?> clkCls = resolvedClk;
             fShowSeconds = findField(clkCls, "mShowSeconds");
-            mUpdateClock = findDeclaredHookable(clkCls, "updateClock");
-            mUpdateShowSeconds = findDeclaredHookable(clkCls, "updateShowSeconds");
+            mUpdateClock = findHierarchyHookable(clkCls, TextView.class, "updateClock");
+            mUpdateShowSeconds = findHierarchyHookable(clkCls, TextView.class, "updateShowSeconds");
 
-            Method mOnAttach = findDeclaredHookable(clkCls, "onAttachedToWindow");
+            Method mOnAttach = findHierarchyHookable(clkCls, TextView.class, "onAttachedToWindow");
             if (mOnAttach != null) {
                 module.hook(mOnAttach)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -163,7 +173,7 @@ final class StatusBarTweaks {
                         });
             }
 
-            Method mSmallTime = findDeclaredHookable(clkCls, "getSmallTime");
+            Method mSmallTime = findHierarchyHookable(clkCls, TextView.class, "getSmallTime");
             if (mSmallTime != null) {
                 module.hook(mSmallTime)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -253,7 +263,7 @@ final class StatusBarTweaks {
             synchronized (clockBaseSizes) { sz = clockBaseSizes.get(tv); }
             if (sz != null) {
                 float cur = tv.getTextSize();
-                if (Float.compare(cur, sz[1]) != 0) sz[0] = cur;
+                if (Math.abs(cur - sz[1]) > 0.5f) sz[0] = cur;
                 float want = sbEnabled ? sz[0] * clockScale : sz[0];
                 sz[1] = want;
                 if (Math.abs(cur - want) > 0.25f) {
@@ -324,13 +334,17 @@ final class StatusBarTweaks {
             Log.w(TAG, "StatusBarTweaks BatteryMeterView hook skipped: " + t.getMessage());
         }
 
-        // Vibrant iOS battery fill colors on VivoHorBatteryIconView
+        // Vibrant iOS battery fill colors & clean iOS 26 capsule on VivoHorBatteryIconView
         try {
             final Class<?> horCls = cl.loadClass("com.vivo.systemui.battery.VivoHorBatteryIconView");
             fHorLevelPaint = findField(horCls, "mLevelPaint");
             fHorLevel = findField(horCls, "mBatteryLevel");
             fHorCharging = findField(horCls, "mCharging");
             fHorPowerSave = findField(horCls, "mIsPowerSave");
+            fHorInCharge = findField(horCls, "mInCharge");
+            fHorPluggedIn = findField(horCls, "mPluggedIn");
+            fHorDarkIntensity = findField(horCls, "mDarkIntensity");
+            fHorIconTint = findField(horCls, "mIconTint");
 
             for (Method m : new Method[]{
                     findDeclaredHookable(horCls, "updateBatteryColors", int.class, int.class, int.class),
@@ -345,6 +359,17 @@ final class StatusBarTweaks {
                             if (horCls.isInstance(self) && self instanceof View) {
                                 View v = (View) self;
                                 synchronized (horBatteryViews) { horBatteryViews.put(v, Boolean.TRUE); }
+                                if (fHorLevelPaint != null) {
+                                    try {
+                                        Paint lp = (Paint) fHorLevelPaint.get(v);
+                                        if (lp != null) {
+                                            int c = lp.getColor();
+                                            if (c != 0xFF30D158 && c != 0xFFFFCC00 && c != 0xFFFF453A) {
+                                                synchronized (horBaseColors) { horBaseColors.put(v, c); }
+                                            }
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
                                 if (sbEnabled && battIosColors) {
                                     applyHorBatteryColor(v);
                                 }
@@ -399,18 +424,33 @@ final class StatusBarTweaks {
     }
 
     private void applyHorBatteryColor(View horView) {
-        if (!sbEnabled || !battIosColors || fHorLevelPaint == null) return;
+        if (fHorLevelPaint == null) return;
         try {
             Paint p = (Paint) fHorLevelPaint.get(horView);
             if (p == null) return;
+            int curCol = p.getColor();
+            if (curCol != 0xFF30D158 && curCol != 0xFFFFCC00 && curCol != 0xFFFF453A) {
+                synchronized (horBaseColors) { horBaseColors.put(horView, curCol); }
+            }
+            if (!sbEnabled || !battIosColors) {
+                Integer base;
+                synchronized (horBaseColors) { base = horBaseColors.get(horView); }
+                if (base != null && curCol != base) {
+                    p.setColor(base);
+                    horView.invalidate();
+                }
+                return;
+            }
             Object parent = horView.getParent();
             int level = 50;
             boolean charging = false;
             boolean powerSave = false;
             if (fHorLevel != null) level = fHorLevel.getInt(horView);
             else if (parent != null && fBmLevel != null) level = fBmLevel.getInt(parent);
-            if (fHorCharging != null) charging = fHorCharging.getBoolean(horView);
-            else if (parent != null && fBmPluggedIn != null) charging = fBmPluggedIn.getBoolean(parent);
+            if (fHorCharging != null && fHorCharging.getBoolean(horView)) charging = true;
+            if (!charging && fHorInCharge != null && fHorInCharge.getBoolean(horView)) charging = true;
+            if (!charging && fHorPluggedIn != null && fHorPluggedIn.getBoolean(horView)) charging = true;
+            if (!charging && parent != null && fBmPluggedIn != null) charging = fBmPluggedIn.getBoolean(parent);
             if (fHorPowerSave != null) powerSave = fHorPowerSave.getBoolean(horView);
             else if (parent != null && fBmPowerSave != null) powerSave = fBmPowerSave.getBoolean(parent);
             int targetColor = 0;
@@ -421,9 +461,18 @@ final class StatusBarTweaks {
             } else if (level <= 20) {
                 targetColor = 0xFFFF453A; // iOS low-battery red
             }
-            if (targetColor != 0 && p.getColor() != targetColor) {
-                p.setColor(targetColor);
-                horView.invalidate();
+            if (targetColor != 0) {
+                if (curCol != targetColor) {
+                    p.setColor(targetColor);
+                    horView.invalidate();
+                }
+            } else {
+                Integer base;
+                synchronized (horBaseColors) { base = horBaseColors.get(horView); }
+                if (base != null && curCol != base) {
+                    p.setColor(base);
+                    horView.invalidate();
+                }
             }
         } catch (Throwable ignored) {}
     }
@@ -643,7 +692,10 @@ final class StatusBarTweaks {
         ArrayList<View> hors;
         synchronized (horBatteryViews) { hors = new ArrayList<>(horBatteryViews.keySet()); }
         for (View v : hors) {
-            if (v != null) applyHorBatteryColor(v);
+            if (v != null) {
+                applyHorBatteryColor(v);
+                v.invalidate();
+            }
         }
 
         ArrayList<Map.Entry<View, String>> nets;
@@ -738,6 +790,14 @@ final class StatusBarTweaks {
         int mod = m.getModifiers();
         return !m.isSynthetic() && !m.isBridge()
                 && !Modifier.isAbstract(mod) && !Modifier.isNative(mod);
+    }
+
+    private static Method findHierarchyHookable(Class<?> cls, Class<?> stopAt, String name, Class<?>... params) {
+        for (Class<?> c = cls; c != null && c != stopAt && c != View.class && c != Object.class; c = c.getSuperclass()) {
+            Method m = findDeclaredHookable(c, name, params);
+            if (m != null) return m;
+        }
+        return null;
     }
 
     private static Method findDeclaredHookable(Class<?> cls, String name, Class<?>... params) {

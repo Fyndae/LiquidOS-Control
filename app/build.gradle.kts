@@ -13,8 +13,8 @@ android {
         applicationId = "io.liquidos.control"
         minSdk = 31
         targetSdk = 35
-        versionCode = 900
-        versionName = "9.0"
+        versionCode = 1010
+        versionName = "10.1"
     }
 
     signingConfigs {

@@ -209,7 +209,7 @@ fun IslandPage(
                     LiquidSliderRow(
                         state = state,
                         key = "persist.land.island_glass_blur",
-                        defaultValue = 0.008f,
+                        defaultValue = 0.004f,
                         valueRange = 0.0f..0.25f,
                         title = "Blur Radius",
                         summary = "Low values give clear glass; raise for frosted depth",
@@ -843,10 +843,10 @@ fun GlassPage(
                 LiquidSliderRow(
                     state = state,
                     key = "persist.land.sysglass_slider_opacity",
-                    defaultValue = 0.88f,
+                    defaultValue = 0.92f,
                     valueRange = 0.00f..1.00f,
                     title = "Slider Fill Opacity",
-                    summary = "Controls transparency of Control Center Volume/Brightness fill bars & Floating Side Volume bar (0% = clear glass, 100% = solid)",
+                    summary = "Controls transparency of Control Center Volume & Brightness slider fill bars (0% = clear glass, 100% = solid)",
                     valueFormatter = { "${(it * 100f).roundToInt()}%" },
                     propFormatter = { String.format(Locale.US, "%.2f", it) },
                     showDivider = false
@@ -854,7 +854,7 @@ fun GlassPage(
                 LiquidSliderRow(
                     state = state,
                     key = "persist.land.sysglass_slider_lum",
-                    defaultValue = 0.95f,
+                    defaultValue = 0.98f,
                     valueRange = 0.00f..1.00f,
                     title = "Slider Fill Luminance",
                     summary = "Controls fill bar brightness from deep dark (0%) to crisp pure white (100%)",
@@ -1178,12 +1178,12 @@ fun MorePage(
                 )
                 LiquidActionRow(
                     title = "Export Backup (JSON)",
-                    summary = "Save all LiquidOS Control settings to local storage",
+                    summary = "Save all LiquidOS Control settings to Download/LiquidOS_Backup.json",
                     onClick = { state.backupConfig() }
                 )
                 LiquidActionRow(
                     title = "Restore Backup (JSON)",
-                    summary = "Reload your saved backup and apply in real time",
+                    summary = "Reload Download/LiquidOS_Backup.json and apply in real time",
                     onClick = { state.restoreConfig() }
                 )
                 LiquidToggleRow(
@@ -1201,7 +1201,7 @@ fun MorePage(
             SettingsGroupCard {
                 LiquidInfoRow(
                     title = "LiquidOS Control",
-                    value = "v9.0",
+                    value = "v10.1",
                     showDivider = false
                 )
                 LiquidInfoRow(

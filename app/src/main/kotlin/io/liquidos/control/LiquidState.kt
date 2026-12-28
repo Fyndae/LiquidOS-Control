@@ -44,8 +44,9 @@ class LiquidState(private val appContext: Context) {
         private set
     var revision by mutableIntStateOf(0)
         private set
-    var fonts by mutableStateOf<List<FontItem>>(emptyList())
+    var fonts by mutableStateOf<List<FontItem>>(BUILTIN_FONTS)
         private set
+    private var fontsScanned = false
 
     private val cache = mutableStateMapOf<String, String>()
     private val lastWriteAt = HashMap<String, Long>()
@@ -64,6 +65,25 @@ class LiquidState(private val appContext: Context) {
     companion object {
         private const val LAUNCHER_ALIAS = "io.liquidos.control.LauncherAlias"
         private val FONT_NAME_REGEX = Regex("[A-Za-z0-9_.-]+")
+
+        private val BUILTIN_FONTS: List<FontItem> = listOf(
+            FontItem("sys", "System Default"),
+            FontItem("lock", "Follow Lock"),
+            FontItem("vivoSansClockVF", "Clock Regular"),
+            FontItem("vivoSansClock-Bold", "Clock Bold"),
+            FontItem("vivoSansClock-Light", "Clock Light"),
+            FontItem("vivoSansClockHAVF-OS7", "HA OS7"),
+            FontItem("vivoSansClockHASerifVF-OS7", "HA Serif"),
+            FontItem("vivoSansClockHASquareVF", "HA Square"),
+            FontItem("vivoSansClockRoundedVF", "Rounded"),
+            FontItem("vivoSansClockSerifVF", "Serif"),
+            FontItem("vivoSansClockSlabVF", "Bold Serif"),
+            FontItem("vivoSansClockStencilVF", "Stencil"),
+            FontItem("vivoSansClockInlineVF", "Inline"),
+            FontItem("vivoSansClockSilkVF", "Silk"),
+            FontItem("vivoSansCondVF", "Condensed"),
+            FontItem("vivoSansCompVF", "Compact")
+        )
 
         val SYSTEM_AREAS: List<SystemAreaSpec> = listOf(
             // System UI & Overlays
@@ -101,8 +121,12 @@ class LiquidState(private val appContext: Context) {
         refreshBridgeStatus()
         refreshLauncherHidden()
         reloadAll()
-        if (fonts.isEmpty()) {
-            fonts = discoverFonts()
+        if (!fontsScanned) {
+            fontsScanned = true
+            ConfigBridge.runAsync {
+                val discovered = discoverFonts()
+                ConfigBridge.postMain { fonts = discovered }
+            }
         }
         ConfigBridge.readAnimScaleAsync { s -> animScale = s }
     }
@@ -164,11 +188,16 @@ class LiquidState(private val appContext: Context) {
     }
 
     fun reloadAll() {
-        val defs = ConfigBridge.buildResetDefaults()
-        for (k in ConfigBridge.ALL_KEYS) {
-            cache[k] = ConfigBridge.get(k, defs[k] ?: "")
+        ConfigBridge.readAllSnapshotAsync { snap ->
+            var changed = false
+            for ((k, v) in snap) {
+                if (cache[k] != v) {
+                    cache[k] = v
+                    changed = true
+                }
+            }
+            if (changed) revision++
         }
-        revision++
     }
 
     fun getString(key: String, def: String): String {
@@ -341,8 +370,8 @@ class LiquidState(private val appContext: Context) {
                 "persist.land.sysglass_zero_tint" to "1.00",
                 "persist.land.sysglass_zero_blur" to "1.00",
                 "persist.land.sysglass_bg_blur" to "1.00",
-                "persist.land.sysglass_slider_opacity" to "0.88",
-                "persist.land.sysglass_slider_lum" to "0.95",
+                "persist.land.sysglass_slider_opacity" to "0.92",
+                "persist.land.sysglass_slider_lum" to "0.98",
                 "persist.land.sysglass_slider_dark_mode" to "0",
                 "persist.land.sysglass_bg_dim" to "0.00",
                 "persist.land.sysglass_exposure" to "0.00",
@@ -384,8 +413,8 @@ class LiquidState(private val appContext: Context) {
                 "persist.land.sysglass_zero_tint" to "0.82",
                 "persist.land.sysglass_zero_blur" to "0.85",
                 "persist.land.sysglass_bg_blur" to "0.90",
-                "persist.land.sysglass_slider_opacity" to "0.88",
-                "persist.land.sysglass_slider_lum" to "0.95",
+                "persist.land.sysglass_slider_opacity" to "0.92",
+                "persist.land.sysglass_slider_lum" to "0.98",
                 "persist.land.sysglass_slider_dark_mode" to "0",
                 "persist.land.sysglass_bg_dim" to "0.00",
                 "persist.land.sysglass_exposure" to "0.00",
@@ -428,8 +457,8 @@ class LiquidState(private val appContext: Context) {
                 "persist.land.sysglass_zero_tint" to "0.86",
                 "persist.land.sysglass_zero_blur" to "0.85",
                 "persist.land.sysglass_bg_blur" to "0.85",
-                "persist.land.sysglass_slider_opacity" to "0.86",
-                "persist.land.sysglass_slider_lum" to "0.95",
+                "persist.land.sysglass_slider_opacity" to "0.90",
+                "persist.land.sysglass_slider_lum" to "0.98",
                 "persist.land.sysglass_slider_dark_mode" to "0",
                 "persist.land.sysglass_bg_dim" to "-0.06",
                 "persist.land.sysglass_exposure" to "0.00",
@@ -524,19 +553,27 @@ class LiquidState(private val appContext: Context) {
     }
 
     fun backupConfig() {
-        val ok = ConfigBridge.saveBackup(appContext)
-        toast(if (ok) "Saved ${ConfigBridge.backupFile(appContext).name}" else "Failed to save backup")
+        ConfigBridge.runAsync {
+            val savedPath = ConfigBridge.saveBackupWithPath(appContext)
+            ConfigBridge.postMain {
+                toast(if (savedPath != null) "Saved $savedPath" else "Failed to save backup")
+            }
+        }
     }
 
     fun restoreConfig() {
-        val n = ConfigBridge.loadBackup(appContext)
-        when {
-            n > 0 -> {
-                reloadAll()
-                toast("Restored $n settings in real time")
+        ConfigBridge.runAsync {
+            val n = ConfigBridge.loadBackup(appContext)
+            ConfigBridge.postMain {
+                when {
+                    n > 0 -> {
+                        reloadAll()
+                        toast("Restored $n settings in real time")
+                    }
+                    n == -1 -> toast("No backup file found in Downloads or app storage")
+                    else -> toast("Restore failed")
+                }
             }
-            n == -1 -> toast("No backup file found yet")
-            else -> toast("Restore failed")
         }
     }
 
@@ -563,24 +600,7 @@ class LiquidState(private val appContext: Context) {
     }
 
     private fun discoverFonts(): List<FontItem> {
-        val list = mutableListOf(
-            FontItem("sys", "System Default"),
-            FontItem("lock", "Follow Lock"),
-            FontItem("vivoSansClockVF", "Clock Regular"),
-            FontItem("vivoSansClock-Bold", "Clock Bold"),
-            FontItem("vivoSansClock-Light", "Clock Light"),
-            FontItem("vivoSansClockHAVF-OS7", "HA OS7"),
-            FontItem("vivoSansClockHASerifVF-OS7", "HA Serif"),
-            FontItem("vivoSansClockHASquareVF", "HA Square"),
-            FontItem("vivoSansClockRoundedVF", "Rounded"),
-            FontItem("vivoSansClockSerifVF", "Serif"),
-            FontItem("vivoSansClockSlabVF", "Bold Serif"),
-            FontItem("vivoSansClockStencilVF", "Stencil"),
-            FontItem("vivoSansClockInlineVF", "Inline"),
-            FontItem("vivoSansClockSilkVF", "Silk"),
-            FontItem("vivoSansCondVF", "Condensed"),
-            FontItem("vivoSansCompVF", "Compact")
-        )
+        val list = BUILTIN_FONTS.toMutableList()
         val seen = list.mapTo(HashSet()) { it.value }
         try {
             val files = File("/system/fonts").listFiles()?.sortedBy { it.name } ?: return list

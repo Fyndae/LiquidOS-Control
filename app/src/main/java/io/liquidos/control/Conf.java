@@ -131,13 +131,23 @@ final class Conf {
 
     private static String restartCommandFor(String proc) {
         if (proc.endsWith(":island")) return "cmd_restart_island";
-        if (proc.startsWith("com.android.settings")) return "cmd_restart_settings";
-        if ("com.android.systemui".equals(proc)) return "cmd_restart_systemui";
-        if ("com.bbk.launcher2".equals(proc)) return "cmd_restart_launcher";
+        if (proc.startsWith("com.android.settings") || proc.startsWith("com.vivo.safecenter")
+                || proc.startsWith("com.bbk.lite.theme")) {
+            return "cmd_restart_settings";
+        }
+        if ("com.android.systemui".equals(proc) || proc.startsWith("com.vivo.systemuiplugin")) {
+            return "cmd_restart_systemui";
+        }
+        if ("com.bbk.launcher2".equals(proc) || proc.startsWith("com.vivo.privacylauncher")
+                || proc.startsWith("com.vivo.card") || proc.startsWith("com.vivo.musicwidgetmix")
+                || proc.startsWith("com.bbk.photoframewidget")) {
+            return "cmd_restart_launcher";
+        }
         if (proc.startsWith("com.vivo.recents")) return "cmd_restart_recents";
         if (proc.startsWith("com.vivo.upslide")) return "cmd_restart_upslide";
         if (proc.startsWith("com.vivo.smartmultiwindow") || proc.startsWith("com.vivo.multifreeform")
-                || proc.startsWith("com.vivo.floatingball")) {
+                || proc.startsWith("com.vivo.floatingball") || proc.startsWith("com.vivo.minscreen")
+                || proc.startsWith("com.vivo.smartshot")) {
             return "cmd_restart_sidebar";
         }
         if (proc.startsWith("com.vivo.globalsearch") || proc.startsWith("com.vivo.hiboard")) {

@@ -82,7 +82,7 @@ final class QsTweaks {
             }
         });
 
-        String msg = "QsTweaks v9.0 installed (on=" + qsEnabled + ", targets=" + hooked + ")";
+        String msg = "QsTweaks v10.0 installed (on=" + qsEnabled + ", targets=" + hooked + ")";
         Log.i(TAG, msg);
         try { module.log(Log.INFO, TAG, msg); } catch (Throwable ignored) {}
         return true;

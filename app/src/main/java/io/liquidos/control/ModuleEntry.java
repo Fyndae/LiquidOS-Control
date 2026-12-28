@@ -50,6 +50,7 @@ public class ModuleEntry extends XposedModule {
     private static final String SYSUI = "com.android.systemui";
     private static final String PLUGIN_APK = "SystemUIPlugin";
     private static final String PLUGIN_PKG = "com.vivo.systemuiplugin";
+    private static final String LAUNCHER_PKG = "com.bbk.launcher2";
     private static final String CONTAINER = "com.vivo.island.view.DynamicCapsuleContainer";
     private static final String ANIMATOR = "com.vivo.island.animation.ContainerAnimatorCommon";
     private static final int STROKE_ORIG = 0x26FFFFFF;
@@ -266,6 +267,18 @@ public class ModuleEntry extends XposedModule {
                 error("install failed in " + this.processName, t);
             }
         }
+        if (this.systemGlass != null && !isIslandProc && param.getDefaultClassLoader() != null) {
+            try {
+                this.systemGlass.installOriginUiBlurHooks(param.getDefaultClassLoader());
+            } catch (Throwable ignored) {}
+            if (LAUNCHER_PKG.equals(pkg)) {
+                try {
+                    this.systemGlass.installLauncher(param.getDefaultClassLoader());
+                } catch (Throwable t) {
+                    error("Launcher glass onPackageLoaded failed", t);
+                }
+            }
+        }
     }
 
     @Override
@@ -281,12 +294,28 @@ public class ModuleEntry extends XposedModule {
             try {
                 install();
                 onPluginLoader(param.getClassLoader());
+                if (this.systemGlass != null) {
+                    this.systemGlass.installOriginUiBlurHooks(param.getClassLoader());
+                }
             } catch (Throwable t) {
                 error("plugin onPackageReady failed in " + this.processName, t);
             }
             return;
         }
         if (!param.isFirstPackage()) return;
+        boolean isIslandProc = this.processName != null && this.processName.endsWith(":island");
+        if (this.systemGlass != null && !isIslandProc) {
+            try {
+                this.systemGlass.installOriginUiBlurHooks(param.getClassLoader());
+            } catch (Throwable ignored) {}
+            if (LAUNCHER_PKG.equals(pkg)) {
+                try {
+                    this.systemGlass.installLauncher(param.getClassLoader());
+                } catch (Throwable t) {
+                    error("Launcher glass install failed", t);
+                }
+            }
+        }
         if (SYSUI.equals(pkg) && SYSUI.equals(this.processName) && !sysuiReadyInstalled) {
             sysuiReadyInstalled = true;
             if (this.systemGlass != null) {
@@ -585,8 +614,25 @@ public class ModuleEntry extends XposedModule {
 
             Method db = cac.getDeclaredMethod("drawBounds", Canvas.class);
             hook(db).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-                if (!islandEnabled) return chain.proceed();
                 Object anim = chain.getThisObject();
+                if (!islandEnabled) {
+                    View cOff = null;
+                    try {
+                        if (fContainer != null) {
+                            Object co = fContainer.get(anim);
+                            if (co instanceof View) cOff = (View) co;
+                        }
+                    } catch (Throwable ignored) {}
+                    stopSampler();
+                    if (cOff != null) {
+                        applyInvert(cOff, false);
+                        fixOpaqueBackgrounds(cOff, false);
+                        fixLumaKey(cOff, false);
+                    }
+                    fixEffectLights(anim, false);
+                    updateStroke(anim, false);
+                    return chain.proceed();
+                }
                 boolean blurVis = false;
                 Object cap = null;
                 RectF dispRect = null;
@@ -700,7 +746,7 @@ public class ModuleEntry extends XposedModule {
     private void applyInvert(View c, boolean on) {
         if (!on) {
             if (inverted.isEmpty()) return;
-            for (Map.Entry<View, Integer> e : inverted.entrySet()) {
+            for (Map.Entry<View, Integer> e : new ArrayList<>(inverted.entrySet())) {
                 if (e.getKey() != null) e.getKey().setLayerType(e.getValue(), null);
             }
             inverted.clear();
@@ -1098,7 +1144,7 @@ public class ModuleEntry extends XposedModule {
             boolean wantClear = musicBgEnabled && blurVis;
             if (!wantClear) {
                 if (hiddenBg.isEmpty()) return;
-                for (Map.Entry<View, Drawable> e : hiddenBg.entrySet()) {
+                for (Map.Entry<View, Drawable> e : new ArrayList<>(hiddenBg.entrySet())) {
                     if (e.getKey() != null) e.getKey().setBackground(e.getValue());
                 }
                 hiddenBg.clear();

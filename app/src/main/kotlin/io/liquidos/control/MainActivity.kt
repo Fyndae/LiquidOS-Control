@@ -179,7 +179,7 @@ private fun LiquidControlRoot(state: LiquidState, isDark: Boolean) {
                     modifier = Modifier
                         .fillMaxSize()
                         .layerBackdrop(backdrop),
-                    beyondViewportPageCount = 1,
+                    beyondViewportPageCount = 0,
                     userScrollEnabled = false
                 ) { page ->
                     when (page) {
@@ -210,7 +210,15 @@ private fun LiquidControlRoot(state: LiquidState, isDark: Boolean) {
                 LiquidBottomTabs(
                     selectedTabIndex = { pagerState.currentPage },
                     onTabSelected = { idx ->
-                        scope.launch { pagerState.animateScrollToPage(idx) }
+                        if (idx != pagerState.currentPage) {
+                            scope.launch {
+                                if (kotlin.math.abs(pagerState.currentPage - idx) > 1) {
+                                    pagerState.scrollToPage(idx)
+                                } else {
+                                    pagerState.animateScrollToPage(idx)
+                                }
+                            }
+                        }
                     },
                     backdrop = backdrop,
                     tabsCount = tabs.size,
@@ -225,7 +233,17 @@ private fun LiquidControlRoot(state: LiquidState, isDark: Boolean) {
                         val selected = pagerState.currentPage == idx
                         val tint = if (selected) accent else LiquidPalette.title(isDark).copy(alpha = 0.72f)
                         LiquidBottomTab(
-                            onClick = { scope.launch { pagerState.animateScrollToPage(idx) } }
+                            onClick = {
+                                if (idx != pagerState.currentPage) {
+                                    scope.launch {
+                                        if (kotlin.math.abs(pagerState.currentPage - idx) > 1) {
+                                            pagerState.scrollToPage(idx)
+                                        } else {
+                                            pagerState.animateScrollToPage(idx)
+                                        }
+                                    }
+                                }
+                            }
                         ) {
                             Icon(
                                 imageVector = tab.icon,

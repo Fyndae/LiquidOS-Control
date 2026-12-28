@@ -133,8 +133,8 @@ final class SettingsHook {
             if ("settings_entry".equals(k)) liveToggle();
         });
 
-        Log.i(TAG, "SettingsHook v9.0 installed");
-        try { module.log(Log.INFO, TAG, "SettingsHook v9.0 installed"); } catch (Throwable ignored) {}
+        Log.i(TAG, "SettingsHook v10.0 installed");
+        try { module.log(Log.INFO, TAG, "SettingsHook v10.0 installed"); } catch (Throwable ignored) {}
     }
 
     private void liveToggle() {
@@ -305,6 +305,7 @@ final class SettingsHook {
     static final class EntryIcon extends Drawable {
         private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint drop = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint shine = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
@@ -313,12 +314,13 @@ final class SettingsHook {
 
         EntryIcon() {
             rim.setStyle(Paint.Style.STROKE);
-            rim.setColor(0x67FFFFFF);
+            rim.setColor(0x266082AA);
+            shadow.setStyle(Paint.Style.FILL);
+            shadow.setColor(0x1E0066EE);
             drop.setStyle(Paint.Style.FILL);
-            drop.setColor(0xEBFFFFFF);
             shine.setStyle(Paint.Style.STROKE);
             shine.setStrokeCap(Paint.Cap.ROUND);
-            shine.setColor(0x9938A3FF);
+            shine.setColor(0xD8FFFFFF);
         }
 
         @Override public int getIntrinsicWidth() { return 96; }
@@ -329,9 +331,15 @@ final class SettingsHook {
         @Override
         protected void onBoundsChange(Rect bounds) {
             bg.setShader(new LinearGradient(
-                    bounds.left, bounds.top, bounds.right, bounds.bottom,
-                    new int[]{0xFF0E3265, 0xFF1F66C8, 0xFF2CC5F2},
-                    new float[]{0f, 0.55f, 1f},
+                    bounds.exactCenterX(), bounds.top, bounds.exactCenterX(), bounds.bottom,
+                    new int[]{0xFFFFFFFF, 0xFFF4F8FC, 0xFFE6EEF7},
+                    new float[]{0f, 0.58f, 1f},
+                    Shader.TileMode.CLAMP));
+            drop.setShader(new LinearGradient(
+                    bounds.left + bounds.width() * 0.30f, bounds.top + bounds.height() * 0.22f,
+                    bounds.left + bounds.width() * 0.70f, bounds.top + bounds.height() * 0.80f,
+                    new int[]{0xFF2CE0FF, 0xFF0099FF, 0xFF005CE6},
+                    new float[]{0f, 0.48f, 1f},
                     Shader.TileMode.CLAMP));
         }
 
@@ -345,29 +353,39 @@ final class SettingsHook {
             rect.set(l, t, l + s, t + s);
             float r = s * 0.28f;
             canvas.drawRoundRect(rect, r, r, bg);
-            rim.setStrokeWidth(Math.max(1f, s * 0.03f));
-            float inset = s * 0.02f;
+            rim.setStrokeWidth(Math.max(1f, s * 0.022f));
+            float inset = s * 0.015f;
             insetRect.set(l + inset, t + inset, l + s - inset, t + s - inset);
-            canvas.drawRoundRect(insetRect, r * 0.94f, r * 0.94f, rim);
+            canvas.drawRoundRect(insetRect, r * 0.95f, r * 0.95f, rim);
+
             float cx = rect.centerX();
             float cy = rect.centerY();
-            dropPath.reset();
-            float topY = cy - s * 0.29f;
-            dropPath.moveTo(cx, topY);
-            dropPath.cubicTo(cx - s * 0.08f, cy - s * 0.14f, cx - s * 0.24f, cy - s * 0.01f, cx - s * 0.24f, cy + s * 0.11f);
-            dropPath.cubicTo(cx - s * 0.24f, cy + s * 0.24f, cx - s * 0.13f, cy + s * 0.30f, cx, cy + s * 0.30f);
-            dropPath.cubicTo(cx + s * 0.13f, cy + s * 0.30f, cx + s * 0.24f, cy + s * 0.24f, cx + s * 0.24f, cy + s * 0.11f);
-            dropPath.cubicTo(cx + s * 0.24f, cy - s * 0.01f, cx + s * 0.08f, cy - s * 0.14f, cx, topY);
-            dropPath.close();
+            buildDroplet(cx, cy + s * 0.025f, s);
+            canvas.drawPath(dropPath, shadow);
+
+            buildDroplet(cx, cy, s);
             canvas.drawPath(dropPath, drop);
-            shine.setStrokeWidth(Math.max(1.5f, s * 0.055f));
-            canvas.drawArc(cx - s * 0.14f, cy - s * 0.02f, cx + s * 0.14f, cy + s * 0.22f, 115f, 55f, false, shine);
+
+            shine.setStrokeWidth(Math.max(1.4f, s * 0.036f));
+            canvas.drawArc(cx - s * 0.135f, cy - s * 0.01f, cx + s * 0.135f, cy + s * 0.22f, 118f, 52f, false, shine);
+        }
+
+        private void buildDroplet(float cx, float cy, float s) {
+            dropPath.reset();
+            float topY = cy - s * 0.285f;
+            dropPath.moveTo(cx, topY);
+            dropPath.cubicTo(cx - s * 0.075f, cy - s * 0.145f, cx - s * 0.225f, cy - s * 0.005f, cx - s * 0.225f, cy + s * 0.115f);
+            dropPath.cubicTo(cx - s * 0.225f, cy + s * 0.238f, cx - s * 0.125f, cy + s * 0.295f, cx, cy + s * 0.295f);
+            dropPath.cubicTo(cx + s * 0.125f, cy + s * 0.295f, cx + s * 0.225f, cy + s * 0.238f, cx + s * 0.225f, cy + s * 0.115f);
+            dropPath.cubicTo(cx + s * 0.225f, cy - s * 0.005f, cx + s * 0.075f, cy - s * 0.145f, cx, topY);
+            dropPath.close();
         }
 
         @Override
         public void setAlpha(int alpha) {
             bg.setAlpha(alpha);
             drop.setAlpha(alpha);
+            shine.setAlpha(alpha);
             invalidateSelf();
         }
     }
